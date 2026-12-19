@@ -16,7 +16,7 @@ What a write refuses, and what it only records:
 
 * A frame with a column the dataset does not declare, or without a key
   column, is a programming error: :class:`ValueError`, nothing staged.
-* A row that breaks a hard rule (a NULL key, a value that is not of the
+* A row that breaks a hard rule (a NULL key column other than an interval's start, a value that is not of the
   column's type, a NaN or infinite number, a declared :class:`Rule`, two
   different rows with one key in the same frame) is left out and counted in
   ``_rejects``; the rest of the frame is stored.
@@ -40,15 +40,17 @@ import json
 import re
 import shutil
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import polars as pl
 
+from equitylake_core import adjust as adjusting
 from equitylake_core.catalog import (
     CATALOG_FILE,
     Catalog,
@@ -58,16 +60,32 @@ from equitylake_core.catalog import (
 )
 from equitylake_core.catalog import REVISIONS_TABLE as REVISIONS
 from equitylake_core.coverage import ATTEMPT_COLUMNS, ATTEMPTS, Cell, cell_keys
+from equitylake_core.intervals import Identity
 from equitylake_core.lock import LAKE_LOCK_FILE, lake_operation, lake_read
-from equitylake_core.read import load
+from equitylake_core.market import Adjustment
+from equitylake_core.read import _day, as_of_moment, empty, load
 from equitylake_core.records import (
     HISTORY_TABLE,
+    changed_partitions,
+    content_digest,
+    current_revision_ids,
+    keys_unique,
     next_revision,
     prepare_record_tables,
     set_current,
 )
-from equitylake_core.spec import DatasetSpec, Registry
+from equitylake_core.spec import _NAME, DatasetSpec, Registry
 from equitylake_core.write import Write, WriteRejected, files_digest
+
+__all__ = [
+    "Commit",
+    "InputChanged",
+    "lake_file_name",
+    "PartitionFiles",
+    "DatasetSummary",
+    "Lake",
+    "LakeWrite",
+]
 
 #: Rows a write left out, counted by reason, with a few of them as JSON.
 REJECTS = "_rejects"
@@ -80,6 +98,10 @@ _RECORD_TABLES = {
     ATTEMPTS: ATTEMPT_COLUMNS,
 }
 _FLOATS = frozenset({"DOUBLE", "FLOAT"})
+_INTEGERS = frozenset(
+    {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT"}
+    | {"UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"}
+)
 _SAMPLE_ROWS = 3
 _UNSAFE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -94,6 +116,113 @@ class Commit:
     partitions: dict[str, tuple[str, ...]]
     #: Rows left out of each dataset, by the reason they were refused.
     rejected: dict[str, dict[str, int]]
+    #: The ``_revisions`` row this write recorded for each dataset it changed.
+    revisions: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+class InputChanged(WriteRejected):
+    """A dataset the write rests on moved since it was read; run the write again."""
+
+    def __init__(self, dataset: str, since: str = "this one read it"):
+        super().__init__(f"{dataset} was published by another write since {since}; run it again")
+        self.dataset = dataset
+
+
+@dataclass(frozen=True)
+class PartitionFiles:
+    """One partition whose new data files the market wrote itself.
+
+    See :meth:`LakeWrite.swap_partitions`. Paths in *remove* and *keep* are
+    data files of the lake the write was opened on.
+    """
+
+    label: str
+    #: SQL selecting the partition's rows; ``None`` for the whole table.
+    where: str | None
+    #: The lake folder its files go in, relative to the table's folder.
+    folder: str = ""
+    add: tuple[Path, ...] = ()
+    remove: tuple[str, ...] = ()
+    keep: tuple[str, ...] = ()
+
+
+@dataclass
+class _MarketSwap:
+    partitions: tuple[PartitionFiles, ...]
+    base: str | None
+    files_root: Path
+    partition_column: str | None
+    metadata: dict[str, Any]
+    identity: Mapping[str, Any] | None
+    unpartition: bool
+    name: Callable[[Path], str]
+    schema_version: int
+    contract_fingerprint: str
+    rows_unchanged: bool = False
+
+
+#: The expectation of a dataset two expectations disagree about: no revision has this id.
+_CONFLICTING = "\x00conflicting expectations"
+
+
+#: Past this many rows a whole-table key check does not fit in memory; it goes
+#: one month of the partition column at a time.
+WHOLE_TABLE_CHECK_MAX_ROWS = 100_000_000
+
+
+def _duplicate_keys(catalog: Catalog, spec: DatasetSpec, where: str | None = None) -> bool:
+    keys = ", ".join(quote_identifier(key) for key in spec.key)
+    scope = f" WHERE {where}" if where else ""
+    return (
+        catalog.execute(
+            f"SELECT 1 FROM {quote_identifier(spec.name)}{scope} "
+            f"GROUP BY {keys} HAVING count(*) > 1 LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _files_have_duplicate_keys(catalog: Catalog, spec: DatasetSpec, files: list[str]) -> bool:
+    if not files:
+        return False
+    keys = ", ".join(quote_identifier(key) for key in spec.key)
+    listed = ", ".join(quote_literal(path) for path in files)
+    return (
+        catalog.execute(
+            f"SELECT 1 FROM read_parquet([{listed}], union_by_name => true, "
+            f"hive_partitioning => false) GROUP BY {keys} HAVING count(*) > 1 LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _date_key_column(catalog: Catalog, spec: DatasetSpec, column: str | None) -> str | None:
+    """*column*, when it is a date key column: partitions by it then cannot share a key."""
+    if not column or column not in spec.key:
+        return None
+    kind = catalog.column_types(spec.name).get(column, "")
+    return column if kind.startswith(("DATE", "TIMESTAMP")) else None
+
+
+def _table_keys_unique(catalog: Catalog, spec: DatasetSpec, column: str | None) -> bool:
+    """One row per key in the whole table."""
+    if not spec.unique or not set(spec.key) <= set(catalog.column_types(spec.name)):
+        return False
+    table = quote_identifier(spec.name)
+    found = catalog.execute(f"SELECT count(*) FROM {table}").fetchone()
+    rows = int(found[0]) if found else 0
+    if rows <= WHOLE_TABLE_CHECK_MAX_ROWS:
+        return not _duplicate_keys(catalog, spec)
+    column = _date_key_column(catalog, spec, column)
+    if column is None:
+        return False
+    name = quote_identifier(column)
+    months = catalog.execute(f"SELECT DISTINCT year({name}), month({name}) FROM {table}").fetchall()
+    return not any(
+        _duplicate_keys(catalog, spec, f"year({name}) = {year} AND month({name}) = {month}")
+        for year, month in months
+        if year is not None
+    )
 
 
 @dataclass(frozen=True)
@@ -148,33 +277,100 @@ def _head(catalog: Catalog, dataset: str) -> int | None:
     return max((int(value) for value in found), default=None)
 
 
-def _canonical(catalog: Catalog, kind: str) -> str:
-    """The name the catalog reports for SQL type *kind* (``TEXT`` is ``VARCHAR``)."""
-    return str(catalog.execute(f"SELECT typeof(CAST(NULL AS {kind}))").fetchone()[0])
+def lake_file_name(source: Path) -> str:
+    """A fresh name in the lake for a market's file: ``<its stem>.<8 hex>.parquet``."""
+    return f"{source.stem}.{uuid.uuid4().hex[:8]}.parquet"
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    sha = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def _recorded(catalog: Catalog, dataset: str, revision_id: str) -> bool:
+    """Whether *dataset* already records a revision *revision_id*."""
+    for table in (REVISIONS, HISTORY_TABLE):
+        if (
+            catalog.has_table(table)
+            and catalog.execute(
+                f"SELECT 1 FROM {table} WHERE dataset = ? AND revision_id = ?",
+                [dataset, revision_id],
+            ).fetchone()
+        ):
+            return True
+    return False
+
+
+def _file_entry(dataset: str, source: Path, target: Path, home: Path) -> dict[str, object]:
+    """What a revision's ``content_digest`` records of one file it placed."""
+    return {
+        "path": f"{dataset}/{target.relative_to(home).as_posix()}",
+        "size_bytes": source.stat().st_size,
+        "sha256": _sha256(source),
+    }
 
 
 class Lake:
-    """The lake at *root*, holding the datasets *registry* declares."""
+    """The lake at *root*, holding the datasets *registry* declares.
 
-    def __init__(self, root: str | Path, registry: Registry):
+    *adjustment* is the market's, for reads with ``adjust``; *identity* says
+    which security a symbol meant on a day, for reads by security.
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        registry: Registry,
+        adjustment: Adjustment | None = None,
+        identity: Identity | None = None,
+        catalog_options: Mapping[str, Any] | None = None,
+    ):
         self.root = Path(root).expanduser().resolve()
         self.registry = registry
+        #: Passed to every :class:`Catalog` this lake opens (memory, threads, scratch).
+        self.catalog_options = dict(catalog_options or {})
+        self.adjustment = adjustment
+        self.identity = identity
+        if identity is not None and registry[identity.dataset].interval is None:
+            raise ValueError(f"identity dataset {identity.dataset} declares no interval")
         if not (self.root / CATALOG_FILE).exists():
             raise CatalogError(f"no lake at {self.root}")
 
     @classmethod
-    def init(cls, root: str | Path, registry: Registry) -> Lake:
+    def init(
+        cls,
+        root: str | Path,
+        registry: Registry,
+        adjustment: Adjustment | None = None,
+        identity: Identity | None = None,
+    ) -> Lake:
         """Make an empty lake at *root*; a lake already there is left as it is."""
         with Catalog(root, create=True) as catalog:
             _prepare_records(catalog)
-        return cls(root, registry)
+        return cls(root, registry, adjustment, identity)
 
     def catalog(self, *, read_only: bool = True) -> Catalog:
-        return Catalog(self.root, read_only=read_only)
+        return Catalog(self.root, read_only=read_only, **self.catalog_options)
 
     def write(self, run: str | None = None) -> LakeWrite:
         """A write to this lake; use as a context manager. *run* names it in the records."""
         return LakeWrite(self, run)
+
+    def by_security(self, dataset: str) -> bool:
+        """Whether *dataset* is read by security: the lake has an identity, the dataset a
+        symbol key column and a time column."""
+        spec, identity = self.registry[dataset], self.identity
+        return (
+            identity is not None
+            and dataset != identity.dataset
+            and identity.symbol in spec.key
+            and spec.time is not None
+        )
 
     def load(
         self,
@@ -185,22 +381,150 @@ class Lake:
         columns: Sequence[str] | None = None,
         snapshot: int | None = None,
         where=None,
+        as_of: date | datetime | str | None = None,
+        versions: bool = False,
+        adjust: str | None = None,
+        strict_adjust: bool = False,
+        symbols: Sequence[str] | None = None,
+        identify: bool = False,
+        on: date | str | None = None,
     ):
-        """The rows of *dataset* as a Polars frame; see :func:`equitylake_core.read.load`."""
+        """The rows of *dataset* as a Polars frame; see :func:`equitylake_core.read.load`.
+
+        *adjust* (one of :data:`equitylake_core.adjust.MODES`) adds ``adj_*``
+        columns for the dataset's ``prices`` and ``adj_is_exact``, from the
+        lake's market adjustment and the same snapshot; *strict_adjust* raises
+        :class:`~equitylake_core.adjust.AdjustmentMissing` for a bar without a
+        factor instead of flagging it.
+
+        *on* keeps the rows of an interval dataset that hold on that day.
+
+        For a dataset read by security (:meth:`by_security`), *identify* adds
+        the identity's security column, empty where no interval covers the
+        row, as the last column. *symbols* (which implies *identify*) names
+        securities, not symbols: a security's rows under every
+        symbol it had, none of another security's that used one of them. A
+        symbol names the security that held it on *as_of*'s day, or without
+        it the one that holds it now or held it last. When such a dataset
+        declares no availability, *as_of* only picks the holder.
+        """
+        spec = self.registry[dataset]
+        market, time, identity = self.adjustment, spec.time, self.identity
+        if adjust is not None:
+            if not spec.prices or time is None:
+                raise ValueError(f"{dataset} has no adjustable prices")
+            if market is None:
+                raise ValueError("this lake has no market adjustment")
+        by_security = identity is not None and time is not None and self.by_security(dataset)
+        if (symbols is not None or identify) and not by_security:
+            raise ValueError(f"{dataset} is not read by security")
+        resolving = by_security and (identify or symbols is not None)
+        if on is not None:
+            if spec.interval is None:
+                raise ValueError(f"{dataset} declares no interval")
+            day = _day(on)
+            assert day is not None
+            held = spec.interval.covers(day)
+            where = held if where is None else held & where
+        holder_day = None
+        if resolving and as_of is not None:
+            moment = as_of_moment(as_of)
+            holder_day = (
+                moment.astimezone(self.registry.zone).date()
+                if isinstance(moment, datetime)
+                else moment
+            )
+            if spec.available is None:
+                as_of = None
+        if columns is not None:
+            unknown = [column for column in columns if column not in spec.columns]
+            if unknown:
+                raise ValueError(f"{dataset} has no column(s) {', '.join(unknown)}")
         with (
             lake_operation(self.root),
             self.catalog() as catalog,
             catalog.pin_snapshot(snapshot) as version,
         ):
-            return load(
-                catalog,
-                self.registry[dataset],
-                start=start,
-                end=end,
-                columns=columns,
-                snapshot=version,
-                where=where,
-            )
+
+            def read(name, *, start=None, end=None, symbols=None, missing_ok=False):
+                other = self.registry[name]
+                chosen = None if symbols is None else pl.col("symbol").is_in(list(symbols))
+                try:
+                    return load(
+                        catalog,
+                        other,
+                        start=start,
+                        end=end,
+                        snapshot=version,
+                        where=chosen,
+                        registry=self.registry,
+                    )
+                except duckdb.CatalogException as exc:
+                    # Not created yet, or not at the pinned snapshot.
+                    if f"Table with name {name} does not exist" not in str(exc):
+                        raise
+                    if missing_ok:
+                        return empty(catalog, other)
+                    raise CatalogError(f"{name} has nothing published") from None
+
+            spans = intervals = span = None
+            if resolving and identity is not None and time is not None:
+                intervals = read(identity.dataset, missing_ok=True)
+                span = self.registry[identity.dataset].interval
+                assert span is not None
+                if symbols is not None:
+                    spans = identity.named(intervals, span, list(symbols), holder_day)
+                    named = pl.col(identity.symbol).is_in(spans[identity.symbol].unique().to_list())
+                    where = named if where is None else named & where
+            whole = adjust is not None or resolving
+            try:
+                frame = load(
+                    catalog,
+                    spec,
+                    start=start,
+                    end=end,
+                    columns=None if whole else columns,
+                    snapshot=version,
+                    where=where,
+                    as_of=as_of,
+                    versions=versions,
+                    registry=self.registry,
+                )
+            except duckdb.CatalogException as exc:
+                # Created after the pinned snapshot: it had no rows then.
+                if f"Table with name {dataset} does not exist at version" not in str(exc):
+                    raise
+                frame = empty(catalog, spec)
+                if columns is not None and not whole:
+                    frame = frame.select(columns)
+            if not whole:
+                return frame
+            if intervals is not None and span is not None and identity is not None and time:
+                if spans is not None:
+                    frame = identity.within(frame, spans, span, time)
+                frame = identity.attach(frame, intervals, span, time)
+            if adjust is not None and market is not None and time is not None:
+                frame = adjusting.apply(
+                    frame,
+                    market,
+                    adjust,
+                    prices=spec.prices,
+                    time=time,
+                    start=_day(start),
+                    end=_day(end),
+                    read=read,
+                    strict=strict_adjust,
+                )
+        wanted = list(spec.columns) if columns is None else list(columns)
+        security = [identity.security] if resolving and identity is not None else []
+        added = [
+            column
+            for column in frame.columns
+            if column not in spec.columns and column not in security
+        ]
+        if columns is None and not resolving:
+            return frame
+        return frame.select(*wanted, *added, *security)
 
     def snapshot(self) -> int:
         """The version of the whole lake: the number of its latest snapshot."""
@@ -245,29 +569,35 @@ class Lake:
             if lean:
                 # Not written since the record tables took their present shape.
                 sources = [
-                    "SELECT dataset, snapshot_id AS snapshot, run, "
+                    "SELECT dataset, snapshot_id AS snapshot, NULL::VARCHAR AS committed, run, "
                     "to_json(string_split(coalesce(partitions, ''), ','))::VARCHAR AS parts, "
                     "rows, rejected, NULL::BIGINT AS revision, NULL AS revision_id "
                     f"FROM {REVISIONS}"
                 ]
             else:
                 select = (
-                    "SELECT dataset, {snapshot} AS snapshot, run_id AS run, "
-                    "changed_partitions AS parts, rows, rejected, revision, revision_id FROM {table}"
+                    "SELECT dataset, {snapshot} AS snapshot, committed_at AS committed, "
+                    "run_id AS run, changed_partitions AS parts, rows, rejected, revision, "
+                    "revision_id FROM {table}"
                 )
                 sources = [select.format(snapshot="snapshot_id", table=REVISIONS)]
                 if catalog.has_table(HISTORY_TABLE):
                     sources.append(
                         select.format(snapshot="snapshot", table=HISTORY_TABLE)
-                        + " WHERE snapshot IS NOT NULL AND revision IS NOT NULL"
+                        + " WHERE revision IS NOT NULL"
                     )
-            scope = "" if dataset is None else "WHERE r.dataset = ?"
+            # A record says when it was committed; its snapshot may have expired
+            # since (retention keeps a revision's rows, not its own snapshot).
+            # Only a record of the earlier shape takes the time from its snapshot,
+            # and one with neither is left out: nothing says when it happened.
+            scope = "" if dataset is None else "AND r.dataset = ?"
             cursor = catalog.execute(
-                "SELECT r.dataset, r.snapshot, (s.snapshot_time AT TIME ZONE 'UTC') AS committed_at, "
-                "r.run, r.parts, r.rows, r.rejected, r.revision, r.revision_id "
+                "SELECT * FROM (SELECT r.dataset, r.snapshot, coalesce("
+                "TRY_CAST(r.committed AS TIMESTAMPTZ), s.snapshot_time) AT TIME ZONE 'UTC' "
+                "AS committed_at, r.run, r.parts, r.rows, r.rejected, r.revision, r.revision_id "
                 f"FROM ({' UNION ALL BY NAME '.join(sources)}) r "
-                "JOIN ducklake_snapshots('lake') s ON s.snapshot_id = r.snapshot "
-                f"{scope} ORDER BY r.snapshot, r.dataset",
+                "LEFT JOIN ducklake_snapshots('lake') s ON s.snapshot_id = r.snapshot) r "
+                f"WHERE r.committed_at IS NOT NULL {scope} ORDER BY r.snapshot, r.dataset",
                 [dataset] if dataset is not None else None,
             )
             names = [column[0] for column in cursor.description]
@@ -275,7 +605,11 @@ class Lake:
         for row in found:
             row["committed_at"] = row["committed_at"].replace(tzinfo=timezone.utc)
             parts = json.loads(row.pop("parts") or "[]")
-            row["partitions"] = tuple(part for part in parts if part)
+            # Recorded as ``<dataset>/<label>`` (the dataset alone when it has
+            # none); rows written before that hold the bare label.
+            prefix = f"{row['dataset']}/"
+            labels = ("" if part == row["dataset"] else part.removeprefix(prefix) for part in parts)
+            row["partitions"] = tuple(label for label in labels if label)
         return found
 
 
@@ -291,7 +625,15 @@ class LakeWrite:
             self._resources = resources.pop_all()
         self._pending: dict[str, _Pending] = {}
         self._empty: list[tuple[str, str, str, str]] = []
+        self._retired: list[str] = []
+        self._rebuilt: list[str] = []
         self._types: dict[str, dict[str, str]] = {}
+        self._swaps: dict[str, _MarketSwap] = {}
+        self._expected: dict[str, str | None] = {}  # or _CONFLICTING
+        self._checks: list[tuple[str, Callable[[Catalog], str | None]]] = []
+        self._on_commit: list[Callable[[Write], None]] = []
+        # Files a rehearsal placed in this lake's data folder for a copy of its catalog.
+        self._rehearsed: list[Path] = []
         self._staging = (
             lake.root / STAGING_DIR / f"{_UNSAFE.sub('_', self.run)}.{uuid.uuid4().hex[:8]}"
         )
@@ -303,8 +645,97 @@ class LakeWrite:
         self.close()
 
     def close(self) -> None:
+        self._drop_rehearsed()
         shutil.rmtree(self._staging, ignore_errors=True)
         self._resources.close()
+
+    def _drop_rehearsed(self) -> None:
+        for path in self._rehearsed:
+            path.unlink(missing_ok=True)
+        self._rehearsed.clear()
+
+    # -- what the write rests on, and what it must pass --------------------------
+
+    def expect(self, dataset: str, revision_id: str | None) -> None:
+        """Refuse the commit unless *dataset* is still at *revision_id* (an input it read).
+
+        Two different expectations of one dataset cannot both hold: the commit is refused.
+        """
+        if dataset in self._expected and self._expected[dataset] != revision_id:
+            revision_id = _CONFLICTING
+        self._expected[dataset] = revision_id
+
+    def check(self, name: str, check: Callable[[Catalog], str | None]) -> None:
+        """Run *check* on the written rows before they commit; a refusal commits nothing."""
+        self._checks.append((name, check))
+
+    def on_commit(self, record: Callable[[Write], None]) -> None:
+        """Let *record* add records of its own to the write, in its transaction."""
+        self._on_commit.append(record)
+
+    # -- partitions the market wrote ----------------------------------------------
+
+    def swap_partitions(
+        self,
+        dataset: str,
+        partitions: Sequence[PartitionFiles],
+        *,
+        base: str | None,
+        files_root: Path,
+        partition_column: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        identity: Mapping[str, Any] | None = None,
+        unpartition: bool = False,
+        name: Callable[[Path], str] | None = None,
+        schema_version: int | None = None,
+        contract_fingerprint: str | None = None,
+        rows_unchanged: bool = False,
+    ) -> None:
+        """Replace *partitions* of *dataset* with data files the market wrote itself.
+
+        For a market that merges rows by its own rules and lays out each
+        partition's files (instead of handing frames to :meth:`put`). *base* is
+        the revision the dataset was at when the market read it: the commit is
+        refused if another write moved it. A file's rows must all fall inside
+        its partition's ``where``. *files_root* is the folder the market wrote
+        the files under; the revision's content digest names each file by its
+        path there. *partition_column* is the column whose value names a
+        partition (keys cannot then span partitions when it is a key column).
+        *metadata* is recorded with the revision; *identity* republishes a
+        revision another lake made, under its number and id. *unpartition*
+        first takes the table out of the catalog's own partitioning (files it
+        laid out itself are being replaced). *name* gives a file's name in the
+        lake (default: :func:`lake_file_name`, never one the lake already has).
+        *schema_version* and *contract_fingerprint* record the shape the rows
+        were written with, when it is not the spec's (a revision restored from
+        elsewhere). *rows_unchanged* declares that the new files hold exactly
+        the rows of the files they replace, only laid out differently (small
+        files merged): the commit is refused unless the two sets of files give
+        the same row digest, and the revision records no changed partition.
+        """
+        spec = self.lake.registry[dataset]
+        schema_version = spec.schema_version if schema_version is None else schema_version
+        if isinstance(schema_version, bool) or schema_version < 1:
+            raise ValueError("schema_version must be a positive integer")
+        if contract_fingerprint is None:
+            contract_fingerprint = spec.contract_fingerprint
+        if not contract_fingerprint:
+            raise ValueError("contract_fingerprint must not be empty")
+        if dataset in self._pending:
+            raise ValueError(f"{dataset}: one write either takes rows or swaps partitions")
+        self._swaps[dataset] = _MarketSwap(
+            tuple(partitions),
+            base,
+            Path(files_root),
+            partition_column,
+            dict(metadata or {}),
+            identity,
+            unpartition,
+            name or lake_file_name,
+            int(schema_version),
+            contract_fingerprint,
+            rows_unchanged,
+        )
 
     # -- taking rows -------------------------------------------------------------
 
@@ -335,6 +766,27 @@ class LakeWrite:
         """Record that *cells* were answered whole, settling an earlier :meth:`partial`."""
         self._answer(dataset, cells, "complete")
 
+    def retire(self, dataset: str) -> None:
+        """Remove *dataset*, which the market no longer declares, from the lake in this commit.
+
+        Earlier snapshots still hold its rows until retention removes them.
+        """
+        if dataset in self.lake.registry:
+            raise ValueError(f"{dataset} is declared: only a dataset the market dropped is retired")
+        if not _NAME.match(dataset):
+            raise ValueError(f"{dataset!r} is not a dataset name")
+        self._retired.append(dataset)
+
+    def rebuild(self, dataset: str) -> None:
+        """Make *dataset*'s table again from its spec in this commit, from the rows it replaces.
+
+        For a spec that dropped or retyped a column, which a write cannot
+        change in place. The commit must replace the dataset's rows. Earlier
+        snapshots still hold the old table until retention removes it.
+        """
+        self.lake.registry[dataset]  # an unknown dataset is a programming error
+        self._rebuilt.append(dataset)
+
     def _answer(self, dataset: str, cells, outcome: str) -> None:
         self.lake.registry[dataset]  # an unknown dataset is a programming error
         self._empty.extend(
@@ -344,11 +796,13 @@ class LakeWrite:
     def _spec_types(self, spec: DatasetSpec) -> dict[str, str]:
         if spec.name not in self._types:
             self._types[spec.name] = {
-                name: _canonical(self.catalog, kind) for name, kind in spec.columns.items()
+                name: self.catalog.canonical_type(kind) for name, kind in spec.columns.items()
             }
         return self._types[spec.name]
 
     def _take(self, dataset: str, frame, *, replace: bool) -> int:
+        if dataset in self._swaps:
+            raise ValueError(f"{dataset}: one write either takes rows or swaps partitions")
         spec = self.lake.registry[dataset]
         arrow = frame.to_arrow() if hasattr(frame, "to_arrow") else frame
         present = set(arrow.column_names)
@@ -411,16 +865,21 @@ class LakeWrite:
         casts, bad = [], []
         for name, kind in spec.columns.items():
             if name in present:
-                casts.append(f"TRY_CAST({q(name)} AS {kind}) AS {q(name)}")
+                cast = f"TRY_CAST({q(name)} AS {kind})"
+                casts.append(f"{cast} AS {q(name)}")
+                refused = f"{cast} IS NULL"
+                if types[name] in _INTEGERS:
+                    # A cast to an integer rounds: 1.5 would be stored as 2.
+                    refused += f" OR {cast}::DOUBLE <> TRY_CAST({q(name)} AS DOUBLE)"
                 bad.append(
-                    f"WHEN {q(name)} IS NOT NULL AND TRY_CAST({q(name)} AS {kind}) IS NULL "
+                    f"WHEN {q(name)} IS NOT NULL AND ({refused}) "
                     f"THEN {quote_literal('bad_type:' + name)}"
                 )
             else:
                 casts.append(f"CAST(NULL AS {kind}) AS {q(name)}")
         reasons = ["WHEN _bad IS NOT NULL THEN _bad"]
         reasons.append(
-            "WHEN " + " OR ".join(f"{q(column)} IS NULL" for column in spec.key) + " "
+            "WHEN " + " OR ".join(f"{q(column)} IS NULL" for column in spec.required_key) + " "
             "THEN 'missing_key'"
         )
         for name in spec.columns:
@@ -515,7 +974,7 @@ class LakeWrite:
     def _stage(self, spec: DatasetSpec, pending: _Pending) -> list[_Change]:
         """Write the new file of every partition the pending rows change."""
         con, q = self.catalog.con, quote_identifier
-        existing = self._existing(spec)
+        existing = {} if spec.name in self._rebuilt else self._existing(spec)
         columns = ", ".join(q(column) for column in spec.columns)
         labels = {
             row[0]
@@ -525,7 +984,12 @@ class LakeWrite:
         }
         if pending.replace:
             labels |= set(existing)
-        same_key = " AND ".join(f"s.{q(column)} = i.{q(column)}" for column in spec.key)
+        same_key = " AND ".join(
+            f"s.{q(column)} = i.{q(column)}"
+            if column in spec.required_key
+            else f"s.{q(column)} IS NOT DISTINCT FROM i.{q(column)}"
+            for column in spec.key
+        )
         order = ", ".join(q(column) for column in spec.sort)
         changes = []
         for label in sorted(labels):
@@ -601,8 +1065,27 @@ class LakeWrite:
 
         return check
 
-    def commit(self, *, message: str | None = None) -> Commit | None:
-        """Publish everything taken so far as one snapshot; ``None`` if it changes nothing."""
+    @staticmethod
+    def _interval_check(spec: DatasetSpec):
+        span = spec.interval
+        assert span is not None
+
+        def check(catalog: Catalog) -> str | None:
+            pairs = span.overlaps(catalog, spec.name)
+            over = ", ".join(span.over)
+            return f"{pairs} pair(s) of rows with one {over} would overlap" if pairs else None
+
+        return check
+
+    def commit(self, *, message: str | None = None, into: Lake | None = None) -> Commit | None:
+        """Publish everything taken so far as one snapshot; ``None`` if it changes nothing.
+
+        *into* rehearses the write instead: it commits into that lake (a copy
+        of this one, borrowing its data files) and this lake is left as it is.
+        Expected inputs are checked against the copy.
+        """
+        if into is not None and self._pending:
+            raise ValueError("only swapped partitions can be rehearsed")
         catalog, registry = self.catalog, self.lake.registry
         try:
             with lake_read(self.lake.root):
@@ -617,98 +1100,335 @@ class LakeWrite:
                 for dataset, pending in self._pending.items()
                 if pending.rejects
             }
-            if not plans and not rejected and not self._empty:
+            retired = [name for name in dict.fromkeys(self._retired) if catalog.has_table(name)]
+            for dataset in dict.fromkeys(self._rebuilt):
+                pending = self._pending.get(dataset)
+                if pending is None or not pending.replace:
+                    raise ValueError(f"{dataset}: a rebuild must replace the dataset's rows")
+                if dataset not in plans:
+                    plans[dataset] = []
+            swaps = {name: found for name, found in self._swaps.items() if found.partitions}
+            if not plans and not rejected and not self._empty and not retired and not swaps:
                 return None
             rows: dict[str, int] = {}
-            with self.lake.catalog(read_only=False) as catalog, Write(catalog) as write:
+            revisions: dict[str, dict[str, Any]] = {}
+            target = into or self.lake
+            with target.catalog(read_only=False) as catalog:
                 _prepare_records(catalog)
-                for dataset in plans:
-                    if _head(catalog, dataset) != bases[dataset]:
-                        raise WriteRejected(
-                            f"{dataset} was published to by another writer; run this write again"
+                prepared = self._prepare_swaps(catalog, swaps)
+                self._drop_rehearsed()
+                with Write(catalog) as write:
+                    for dataset, (found, receipt) in prepared.items():
+                        self._swap(
+                            write, catalog, registry[dataset], found, receipt, rows, revisions
                         )
-                for dataset in plans:
-                    self._check_columns(catalog, registry[dataset])
-                for dataset, changes in plans.items():
-                    spec = registry[dataset]
-                    write.create(dataset, spec.columns)
-                    add = []
-                    for change in changes:
+                    for dataset in plans:
+                        if _head(catalog, dataset) != bases[dataset]:
+                            raise WriteRejected(
+                                f"{dataset} was published to by another writer; run this write again"
+                            )
+                    for dataset in plans:
+                        if dataset not in self._rebuilt:
+                            self._check_columns(catalog, registry[dataset])
+                    for dataset in [*retired, *dict.fromkeys(self._rebuilt)]:
+                        write.drop(dataset)
+                    for dataset, changes in plans.items():
+                        spec = registry[dataset]
+                        write.create(dataset, spec.columns)
+                        add = []
+                        written = []
                         home = catalog.table_dir(dataset)
-                        for source in change.add:
-                            target = (
-                                home / change.label if change.label else home
-                            ) / f"part.{uuid.uuid4().hex[:8]}.parquet"
-                            write.place(source, target)
-                            add.append(target)
-                    remove = [path for change in changes for path in change.remove]
-                    write.swap(dataset, add=add, remove=remove)
-                    if spec.key_spans_partitions:
-                        write.check(f"{dataset} key", self._key_check(spec))
-                    write.record(
-                        REVISIONS,
-                        self._revision(dataset, changes, add, rejected.get(dataset, {}), rows),
-                    )
-                for dataset, reasons in rejected.items():
-                    for reason, count in reasons.items():
-                        samples = self._pending[dataset].rejects[reason][1]
+                        for change in changes:
+                            for source in change.add:
+                                target = (
+                                    home / change.label if change.label else home
+                                ) / f"part.{uuid.uuid4().hex[:8]}.parquet"
+                                written.append(_file_entry(dataset, source, target, home))
+                                write.place(source, target)
+                                add.append(target)
+                        remove = [path for change in changes for path in change.remove]
+                        write.swap(dataset, add=add, remove=remove)
+                        if spec.key_spans_partitions:
+                            write.check(f"{dataset} key", self._key_check(spec))
+                        if spec.interval is not None and spec.interval.over:
+                            write.check(f"{dataset} intervals", self._interval_check(spec))
                         write.record(
-                            REJECTS,
+                            REVISIONS,
+                            self._revision(
+                                spec, changes, add, written, rejected.get(dataset, {}), rows
+                            ),
+                        )
+                    for dataset, reasons in rejected.items():
+                        for reason, count in reasons.items():
+                            samples = self._pending[dataset].rejects[reason][1]
+                            write.record(
+                                REJECTS,
+                                {
+                                    "dataset": dataset,
+                                    "run": self.run,
+                                    "reason": reason,
+                                    "rows": count,
+                                    "sample": "[" + ", ".join(samples) + "]",
+                                },
+                            )
+                    moment = datetime.now(timezone.utc)
+                    for dataset, period, entity, outcome in dict.fromkeys(self._empty):
+                        write.record(
+                            ATTEMPTS,
                             {
                                 "dataset": dataset,
+                                "period": period,
+                                "entity": entity,
                                 "run": self.run,
-                                "reason": reason,
-                                "rows": count,
-                                "sample": "[" + ", ".join(samples) + "]",
+                                "asked_at": moment,
+                                "outcome": outcome,
                             },
                         )
-                moment = datetime.now(timezone.utc)
-                for dataset, period, entity, outcome in dict.fromkeys(self._empty):
-                    write.record(
-                        ATTEMPTS,
-                        {
-                            "dataset": dataset,
-                            "period": period,
-                            "entity": entity,
-                            "run": self.run,
-                            "asked_at": moment,
-                            "outcome": outcome,
-                        },
-                    )
-                result = write.commit(message=message or self.run)
+                    for name, check in self._checks:
+                        write.check(name, check)
+                    for record in self._on_commit:
+                        record(write)
+                    result = write.commit(message=message or self.run)
+                if into is not None and catalog.borrows_data:
+                    # Placed in this lake's data folder for a copy of its catalog:
+                    # they belong to no snapshot here, and go before the next commit.
+                    self._rehearsed.extend(write.placed)
         finally:
             for pending in self._pending.values():
                 self.catalog.con.execute(f"DROP TABLE IF EXISTS {pending.table}")
             self._pending.clear()
             self._empty.clear()
+            self._retired.clear()
+            self._rebuilt.clear()
+            self._swaps.clear()
+            self._expected.clear()
+            self._checks.clear()
+            self._on_commit.clear()
             shutil.rmtree(self._staging, ignore_errors=True)
         return Commit(
             result.snapshot,
             rows,
             {
-                dataset: tuple(change.label for change in changes)
-                for dataset, changes in plans.items()
+                **{
+                    dataset: tuple(change.label for change in changes)
+                    for dataset, changes in plans.items()
+                },
+                **{
+                    dataset: tuple(part.label for part in found.partitions)
+                    for dataset, found in swaps.items()
+                },
             },
             rejected,
+            revisions,
         )
+
+    # -- committing partitions the market wrote ---------------------------------
+
+    def _prepare_swaps(
+        self, catalog: Catalog, swaps: dict[str, _MarketSwap]
+    ) -> dict[str, tuple[_MarketSwap, dict[str, Any]]]:
+        """Check what the swaps rest on, and number their revisions; under the lake lock."""
+        current = current_revision_ids(catalog)
+        for dataset, found in swaps.items():
+            if current.get(dataset) != found.base:
+                raise InputChanged(dataset, "checkout")
+        for dataset, revision_id in self._expected.items():
+            if current.get(dataset) != revision_id:
+                raise InputChanged(dataset)
+        prepared = {}
+        for dataset, found in swaps.items():
+            schema_version, fingerprint = found.schema_version, found.contract_fingerprint
+            files = [
+                {
+                    "path": f"{dataset}/{source.relative_to(found.files_root).as_posix()}",
+                    "size_bytes": source.stat().st_size,
+                    "sha256": _sha256(source),
+                }
+                for part in found.partitions
+                for source in part.add
+            ]
+            newest = next_revision(catalog, dataset) - 1
+            receipt: dict[str, Any] = {
+                "revision": newest + 1,
+                "revision_id": uuid.uuid4().hex,
+                "committed_at": datetime.now(timezone.utc).isoformat(),
+                "run_id": self.run,
+                "schema_version": schema_version,
+                "contract_fingerprint": fingerprint,
+                "content_digest": content_digest(dataset, schema_version, fingerprint, files),
+                "files": files,
+            }
+            if found.identity is not None:
+                revision = int(found.identity["revision"])
+                revision_id = str(found.identity["revision_id"])
+                if (
+                    revision < 0
+                    or (newest and revision <= newest)
+                    or _recorded(catalog, dataset, revision_id)
+                ):
+                    raise WriteRejected(
+                        f"{dataset}: revision {revision} is not newer than this lake's {newest}"
+                    )
+                receipt.update(revision=revision, revision_id=revision_id)
+                for field_name in ("committed_at", "run_id", "content_digest"):
+                    if found.identity.get(field_name):
+                        receipt[field_name] = str(found.identity[field_name])
+            removed = changed_partitions(
+                dataset, [part.label for part in found.partitions if not part.add and not part.keep]
+            )
+            metadata = {**found.metadata, "base_revision_id": current.get(dataset)}
+            if removed:
+                metadata["removed_partitions"] = removed
+            receipt["metadata"] = metadata
+            prepared[dataset] = (found, receipt)
+        return prepared
+
+    def _swap(
+        self,
+        write: Write,
+        catalog: Catalog,
+        spec: DatasetSpec,
+        found: _MarketSwap,
+        receipt: dict[str, Any],
+        rows: dict[str, int],
+        revisions: dict[str, dict[str, Any]],
+    ) -> None:
+        """Place the market's files in *catalog*'s lake and record the revision they make."""
+        dataset = spec.name
+        ours, theirs = self.catalog.data_root, catalog.data_root
+        if found.unpartition and catalog.has_table(dataset):
+            # Registered files are refused by a table the catalog partitions itself.
+            catalog.unpartition(dataset)
+        # Each file column is registered with the table's type where the table
+        # has the column, else the declared one, and must have exactly that type:
+        # readers take one type per column. A file that differs is written again.
+        types = {name: catalog.canonical_type(kind) for name, kind in spec.columns.items()}
+        if catalog.has_table(dataset):
+            types.update(catalog.column_types(dataset))
+
+        def fits(source: Path) -> bool:
+            kinds = catalog.file_types([source])
+            return all(kind == types[name] for name, kind in kinds.items() if name in types)
+
+        add: list[Path] = []
+        remove: list[str] = []
+        holding: list[str] = []
+        for part in found.partitions:
+            if part.where and part.add:
+                listed = ", ".join(quote_literal(path.as_posix()) for path in part.add)
+                counted = catalog.execute(
+                    f"SELECT count(*) FROM read_parquet([{listed}], union_by_name => true, "
+                    f"hive_partitioning => false) WHERE ({part.where}) IS NOT TRUE"
+                ).fetchone()
+                outside = int(counted[0]) if counted else 0
+                if outside:
+                    raise WriteRejected(
+                        f"{dataset}: {outside} row(s) written to {part.label} do not belong to it"
+                    )
+            home = catalog.table_dir(dataset)
+            directory = home / part.folder if part.folder else home
+            for source in part.add:
+                target = directory / found.name(source)
+                write.place(
+                    source, target, conform_to=None if fits(source) else dataset, types=types
+                )
+                add.append(target)
+                holding.append(target.as_posix())
+            # A copy of the lake's catalog reads the same files at the same place.
+            remove.extend(
+                (theirs / Path(path).relative_to(ours)).as_posix() for path in part.remove
+            )
+            holding.extend((theirs / Path(path).relative_to(ours)).as_posix() for path in part.keep)
+        moved = files_digest(catalog, dataset, remove) if found.rows_unchanged else None
+        write.swap(dataset, add=add, remove=remove, columns=spec.columns)
+        where = " OR ".join(f"({part.where})" for part in found.partitions if part.where)
+        column = found.partition_column
+
+        def sync(catalog: Catalog) -> str | None:
+            # Which revision the table now holds, and whether its keys are unique.
+            if moved is not None:
+                placed = files_digest(catalog, dataset, add)
+                if placed.digest != moved.digest:
+                    return (
+                        f"{dataset}: the merged files hold {placed.rows} row(s) "
+                        f"({placed.digest}), not the {moved.rows} they replace ({moved.digest})"
+                    )
+                # The same rows: whether their keys are unique has not changed.
+                set_current(catalog, dataset, receipt["revision_id"], keys_unique(catalog, dataset))
+                return None
+            if not spec.unique:
+                unique = False
+            elif keys_unique(catalog, dataset) and (
+                not where or _date_key_column(catalog, spec, column)
+            ):
+                # Other partitions cannot hold these keys: check the changed ones only.
+                unique = not _files_have_duplicate_keys(catalog, spec, holding)
+            else:
+                unique = _table_keys_unique(catalog, spec, column)
+            set_current(catalog, dataset, receipt["revision_id"], unique)
+            return None
+
+        write.check(f"{dataset} sync state", sync)
+
+        def row(catalog: Catalog) -> dict[str, object]:
+            digest = files_digest(catalog, dataset, holding)
+            rows[dataset] = digest.rows
+            recorded = {
+                "dataset": dataset,
+                "revision_id": receipt["revision_id"],
+                "revision": receipt["revision"],
+                "run_id": receipt["run_id"],
+                "committed_at": receipt["committed_at"],
+                "schema_version": receipt["schema_version"],
+                "contract_fingerprint": receipt["contract_fingerprint"],
+                "content_digest": receipt["content_digest"],
+                "changed_partitions": json.dumps(
+                    []
+                    if found.rows_unchanged
+                    else changed_partitions(dataset, [part.label for part in found.partitions])
+                ),
+                "metadata": json.dumps(receipt["metadata"], sort_keys=True, default=str),
+                # Set by the sync check earlier in the same transaction.
+                "unique_keys": bool(keys_unique(catalog, dataset)),
+                "rows": digest.rows,
+                "rows_digest": digest.digest,
+                "digest_algorithm": digest.algorithm,
+                "digest_where": where,
+            }
+            revisions[dataset] = {**recorded, "files": receipt["files"]}
+            return recorded
+
+        write.record(REVISIONS, row)
 
     def _revision(
         self,
-        dataset: str,
+        spec: DatasetSpec,
         changes: list[_Change],
         files: list[Path],
+        written: list[dict[str, object]],
         rejected: dict[str, int],
         rows: dict[str, int],
     ):
-        """The ``_revisions`` row of this write for *dataset*, built inside the transaction."""
+        """The ``_revisions`` row of this write for *spec*, built inside the transaction."""
+        dataset = spec.name
+        labels = [change.label for change in changes]
+        where = " OR ".join(
+            f"({spec.label_sql()} = {quote_literal(label)})" for label in labels if label
+        )
+        removed = changed_partitions(dataset, [c.label for c in changes if not c.add])
 
         def row(catalog: Catalog) -> dict[str, object]:
             digest = files_digest(catalog, dataset, files)
             rows[dataset] = digest.rows
+            base = current_revision_ids(catalog).get(dataset)
             revision_id = uuid.uuid4().hex
             # A write merges by key and refuses a frame with two rows for one,
             # so the table holds one row per key.
             set_current(catalog, dataset, revision_id, True)
+            fingerprint = spec.contract_fingerprint
+            metadata: dict[str, object] = {"base_revision_id": base}
+            if removed:
+                metadata["removed_partitions"] = removed
             return {
                 "dataset": dataset,
                 "revision_id": revision_id,
@@ -716,11 +1436,17 @@ class LakeWrite:
                 "revision": next_revision(catalog, dataset),
                 "run_id": self.run,
                 "committed_at": datetime.now(timezone.utc).isoformat(),
-                "changed_partitions": json.dumps([change.label for change in changes]),
-                "metadata": "{}",
+                "schema_version": spec.schema_version,
+                "contract_fingerprint": fingerprint,
+                "content_digest": content_digest(
+                    dataset, spec.schema_version, fingerprint, written
+                ),
+                "changed_partitions": json.dumps(changed_partitions(dataset, labels)),
+                "metadata": json.dumps(metadata, sort_keys=True),
                 "rows": digest.rows,
                 "rows_digest": digest.digest,
                 "digest_algorithm": digest.algorithm,
+                "digest_where": where,
                 "rejected": sum(rejected.values()),
             }
 

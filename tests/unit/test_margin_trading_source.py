@@ -184,19 +184,10 @@ def test_archived_pages_replay_to_the_same_rows(tmp_path):
         cfg, "margin_trading", "run-1", source="eastmoney", request_scope="daily:2025-01-02"
     )
     assert len(evidence.observation_ids) == 2
-    kept = archive.archive.records("margin_trading")
-    cells = (("2025-01-02", ""),)
-    pages = sorted(
-        (
-            (
-                Request(eastmoney_dc.SOURCE, r.request_params["key"], r.url, cells=cells),
-                archive.archive.read(r),
-            )
-            for r in kept
-        ),
-        key=lambda page: page[0].key,
-    )
-    replayed = margin.replay(pages)
+    answers: dict[str, list[bytes]] = {}
+    for record in sorted(archive.archive.records("margin_trading"), key=lambda r: r.captured_at):
+        answers.setdefault(record.key, []).append(archive.archive.read(record))
+    replayed = margin.replay(DAY, answers)
     assert replayed.sort("symbol").equals(fetched.sort("symbol"))
 
 
@@ -226,7 +217,7 @@ def test_the_daily_step_archives_every_page_and_publishes_under_its_capture(tmp_
     assert result["rows_written"] == 600
     assert len(list(cfg.staging_root.glob("margin_trading/**/*.parquet"))) == 1
     kept = RawPayloadArchive(cfg.meta_root, enabled=True).records("margin_trading")
-    assert sorted(r.request_params["key"] for r in kept) == [
+    assert sorted(r.key for r in kept) == [
         "margin_trading:2024-06-28:p1",
         "margin_trading:2024-06-28:p2",
     ]

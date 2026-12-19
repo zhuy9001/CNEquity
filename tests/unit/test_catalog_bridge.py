@@ -258,13 +258,7 @@ def test_catalog_retention_ignores_a_note_citing_a_revision_and_keeps_a_hold(tmp
     )
     catalog_retention(config, apply=True)
     with Catalog(lake_root(config), read_only=True) as catalog:
-        live = {
-            int(row[0])
-            for row in catalog.execute(
-                "SELECT snapshot_id FROM ducklake_snapshots('lake')"
-            ).fetchall()
-        }
-        assert revision_snapshot(catalog, "daily_bars", cited.revision_id)[0] not in live
+        assert revision_snapshot(catalog, "daily_bars", cited.revision_id) is None
         version, _ = revision_snapshot(catalog, "daily_bars", held.revision_id)
         assert catalog.execute(
             f"SELECT close FROM daily_bars AT (VERSION => {version})"
@@ -448,8 +442,7 @@ def test_retention_moves_a_kept_revision_to_a_later_snapshot_with_the_same_rows(
         from equitylake_core.records import revision_snapshot
 
         # Out of the newest two: no longer readable, and no longer pointed at.
-        version, _ = revision_snapshot(catalog, "adj_factors", first.revision_id)
-    assert version not in _live(root)
+        assert revision_snapshot(catalog, "adj_factors", first.revision_id) is None
 
 
 def test_retention_keeps_a_replaced_revision_only_within_the_days_unless_held(tmp_path):
@@ -511,3 +504,32 @@ def test_an_upgrade_holds_the_lake_as_it_found_it_and_retention_keeps_it(tmp_pat
     catalog_retention(config, apply=True, keep=1)
     assert before in _live(root)
     assert not found & _live(root)  # an unheld older snapshot went
+
+
+def test_a_new_table_takes_the_declared_types_not_the_first_files(tmp_path):
+    # industry_index once stored its counts as UINTEGER (the frame's UInt32)
+    # though they are declared BIGINT.
+    config = Config(data_root=tmp_path)
+    rows = pl.DataFrame(
+        {
+            "trade_date": [date(2024, 1, 2)],
+            "industry_code": ["801010"],
+            "level": ["L1"],
+            "weighting": ["equal"],
+            "ret": [0.01],
+            "n_members": [10],
+            "n_priced": [9],
+            "n_excluded": [1],
+            "amount": [1.0],
+            "source": ["derived"],
+            "data_version": ["v"],
+            "fetched_at": [datetime(2024, 1, 2, tzinfo=timezone.utc)],
+        },
+        schema_overrides={c: pl.UInt32 for c in ("n_members", "n_priced", "n_excluded")},
+    )
+    publish_rows(config, "industry_index", rows)
+    with Catalog(lake_root(config), read_only=True) as catalog:
+        types = catalog.column_types("industry_index")
+        stored = catalog.execute("SELECT n_members, n_excluded FROM industry_index").fetchall()
+    assert {types[c] for c in ("n_members", "n_priced", "n_excluded")} == {"BIGINT"}
+    assert stored == [(10, 1)]

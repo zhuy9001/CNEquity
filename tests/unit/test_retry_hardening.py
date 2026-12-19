@@ -8,8 +8,8 @@ import cnequity.steps  # noqa: F401
 from cnequity.config import Config, WaveConfig
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
-from cnequity.orchestrator.run_lock import RunLockError, run_lock
 from cnequity.storage.layout import init_data_layout
+from equitylake_core.runs import RunLockError, run_lock
 
 
 def test_retry_pending_when_batches_still_running(tmp_path):
@@ -645,7 +645,7 @@ def test_reconcile_keeps_a_run_with_fresh_batch_heartbeat(tmp_path):
     old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
     with manifest._connect() as conn:
         conn.execute(
-            "UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?",
+            "UPDATE runs SET started_at = ? WHERE run_id = ?",
             (old, run_id),
         )
     manifest.start_batch(run_id, "batch-0", "valuation_metrics", "valuation_metrics")
@@ -742,7 +742,7 @@ def _backdate(cfg, run_id: str, when: str = "2020-01-01T00:00:00+00:00") -> None
     import sqlite3
 
     with sqlite3.connect(cfg.manifest_path) as conn:
-        conn.execute("UPDATE ingestion_runs SET started_at=? WHERE run_id=?", (when, run_id))
+        conn.execute("UPDATE runs SET started_at=? WHERE run_id=?", (when, run_id))
         conn.execute(
             "UPDATE ingestion_batches SET started_at=?, heartbeat_at=? WHERE run_id=?",
             (when, when, run_id),
@@ -799,7 +799,7 @@ def test_a_shorter_configured_window_is_still_honoured(tmp_path):
 
 def test_a_running_job_holds_its_own_run_lock(tmp_path, monkeypatch):
     """Which is what makes the lock usable as proof of life."""
-    from cnequity.orchestrator.run_lock import is_run_locked
+    from equitylake_core.runs import is_run_locked
 
     cfg = Config(data_root=tmp_path / "data", tdx_allow_mock=True)
     init_data_layout(cfg)
@@ -874,7 +874,7 @@ def test_a_stalled_lock_holder_is_named_rather_than_waited_on_forever(tmp_path):
     import sys
     import time as _time
 
-    from cnequity.orchestrator.run_lock import RunLockError, lock_path, run_lock
+    from equitylake_core.runs import RunLockError, lock_path, run_lock
 
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
@@ -1056,9 +1056,7 @@ def test_a_finished_batch_proves_the_owner_was_alive(tmp_path):
 
     long_ago = (datetime.now(timezone.utc) - timedelta(seconds=201)).isoformat()
     with sqlite3.connect(cfg.manifest_path) as conn:
-        conn.execute(
-            "UPDATE ingestion_runs SET started_at = ? WHERE run_id = ?", (long_ago, run_id)
-        )
+        conn.execute("UPDATE runs SET started_at = ? WHERE run_id = ?", (long_ago, run_id))
 
     # Phase one: started long ago, finished just now, nothing left running.
     manifest.start_batch(run_id, "batch-0", "instruments", "instruments")
@@ -1082,7 +1080,7 @@ def test_a_second_engine_in_this_process_is_not_told_another_process_holds_it(tm
     explanation that is certainly wrong, and the one that sends an operator
     hunting for a peer that does not exist.
     """
-    from cnequity.orchestrator.run_lock import reentrant_run_lock
+    from equitylake_core.runs import reentrant_run_lock
 
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)
@@ -1104,7 +1102,7 @@ def test_a_second_engine_in_this_process_is_not_told_another_process_holds_it(tm
 def test_a_run_lock_held_by_another_thread_says_so(tmp_path):
     import threading
 
-    from cnequity.orchestrator.run_lock import reentrant_run_lock
+    from equitylake_core.runs import reentrant_run_lock
 
     cfg = Config(data_root=tmp_path / "data")
     init_data_layout(cfg)

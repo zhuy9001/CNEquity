@@ -1,6 +1,8 @@
 # 配置参考
 
-配置是 TOML 文件。完整的键和默认值以随包模板为准，模板里每段都有注释：仓库副本见 [`configs/cnequity.example.toml`](https://github.com/rootSunc/CNEquity/blob/main/configs/cnequity.example.toml)，或运行 `cne config show --defaults`。本页说明配置如何生效，以及各段管什么。
+想知道某个设置写在哪、怎么生效时读本页：先看配置的查找顺序和继承方式，再按段查表。
+
+配置是 TOML 文件。完整的键和默认值以随包模板为准，模板里每段都有注释：仓库副本见 [`configs/cnequity.example.toml`](https://github.com/rootSunc/CNEquity/blob/main/configs/cnequity.example.toml)，或运行 `cne config show --defaults`。
 
 ```bash
 cne config create      # 写出用户级配置，只含 extends 和 [data].root
@@ -47,7 +49,7 @@ enabled = false
 | 段 | 说明 |
 |---|---|
 | `[data]` | `root`：湖根目录。不同的湖（正式湖、演示湖）用不同路径 |
-| `[duckdb]` | `path`（支持 `{data.root}` 占位符）、`memory_limit`、`threads`：查询连接的资源 |
+| `[duckdb]` | `path`（支持 `{data.root}` 占位符）、`memory_limit`（默认 2GB）、`threads`：查询连接的资源。`threads` 默认不设上限，用满全部核 |
 | `[duckdb.<工作负载>]` | 可选，分别覆盖 `write`、`audit`、`export`、`maintenance` 连接的 `memory_limit`、`threads`、`temp_directory`、`max_temp_directory_size`。内置值：写入和导出 4GB，审计 512MB 单线程，维护 8GB |
 | `[query]` | `scan_budget_rows`（默认 4000000）：控制台数据浏览和 MCP `query_dataset` 在分页前可选中的行数上限 |
 | `[logging]` | `console_level`、`file_level`（默认 `INFO`）；`heartbeat_seconds`（默认 30，安静这么久后报告进度，0 关闭）；`retention_days`（默认 30，`cne run clean` 清理更早的命令日志，0 不清理） |
@@ -60,11 +62,11 @@ enabled = false
 | `[datasets]` | `best_effort`：尽力而为档的数据集默认不调度，列在这里才启用（`["all"]` 全部启用）。未启用的数据集新鲜度显示为 `removed` 而不是落后 |
 | `[datasets.history_from]` | 按数据集写这个湖的历史从哪天开始，如 `fund_flow = 2023-09-11`；规划器不再把更早的日子算作缺口，改早即可往前补 |
 | `[datasets.history_until]` | 唯一来源已经停止的数据集，写历史到哪天为止；之后的日子不再算欠着，接上新来源后删掉这一行 |
-| `[incremental]` | `negative_evidence_ttl_days`（默认 7）：「来源此处为空」的有效期；`deep_reconciliation_dow`（默认 6）：每周做一次深度对账的星期，0 每次都做 |
+| `[incremental]` | `deep_reconciliation_dow`（默认 6）：每周做一次深度对账的星期，0 每次都做 |
 | `[minute_bars]`、`[trade_ticks]`、`[futures]` | 分钟线、分笔、期货与期权，默认关闭。请求量和磁盘量随范围增长，先在小范围核对用量 |
 | `[orchestrator]` | 并发与重试：`workers`、`tdx_daily_workers`、`source_concurrency`（每个来源的在途请求上限）、`batch_size`、`max_retries`、`batch_stale_seconds`、`batch_stall_seconds` |
 | `[on_demand]` | 按需抓取的数据集（默认 `stock_news`、`research_reports`），由 `cne query --dataset X --symbol Y` 触发 |
-| `[raw_archive]` | 来源原始响应压缩存到 `meta/raw`。请求凭证、代理设置、Cookie 和 authorization 头一律不存档。大原文可用 `cne storage raw-external` 登记到外置目录。`pack_after_days`（默认 7，0 关闭）：`cne run maintain` 把早于这个天数的日期各打包成两个 Parquet 文件，原地读取，可用 `cne storage raw-pack` 预览或手动执行 |
+| `[raw_archive]` | 来源原始响应压缩存到 `meta/raw`。请求凭证、代理设置、Cookie 和 authorization 头一律不存档。大原文可用 `cne storage raw-external` 登记到外置目录。`pack_after_days`（默认 7，0 关闭）：`cne run maintain` 把早于这个天数的日期各打包成两个 Parquet 文件，原地读取，可用 `cne storage raw-pack` 预览或手动执行。审计会把最近 7 天公告索引、两融、概念板块和行业成分的存档响应重新解析，与已发布的行比对，对不上就报警告 |
 
 ## 来源 {#sources}
 
@@ -72,7 +74,9 @@ enabled = false
 
 `[tdx_protocol]` 管通达信行情协议（主机、限速、超时）；`[failover]` 配置主备来源快照与比对，不会自动切换主来源（日线用新浪批量行情做同日对照，全市场约 8 次请求）；`[exchange_audit]` 把日线与交易所发布的收盘价对照，结果只作提示，不让运行失败。
 
-同一网络出口上有多个湖或多个进程时，设同一个 `CNE_RATE_LIMIT_ROOT`，让它们共用限速、冷却和预算账本。
+!!! tip "多个湖共用一个网络出口"
+
+    同一网络出口上有多个湖或多个进程时，设同一个 `CNE_RATE_LIMIT_ROOT`，让它们共用限速、冷却和预算账本。
 
 ### 凭证 {#credentials}
 
@@ -93,7 +97,7 @@ Tushare 默认只用于按需回填（`[sources.tushare].daily = false`）。设
 | `[job.init.phases]` | `cne init` 的阶段顺序 |
 | `[source_health]` | `vantage`：本机网络出口的标签，来源探测结果按标签分开解读 |
 
-不带参数的 `cne run daily` 按配置顺序跑完全部日更组，再跑事件流组；`--group <名称>` 只跑一个组。
+不带参数的 `cne sync`（或 `cne run daily`）按配置顺序跑完全部日更组，再跑事件流组；`--group <名称>` 只跑一个组。
 
 ## 质量与存储 {#quality-and-storage}
 
@@ -155,9 +159,21 @@ memory_limit = "2GB"    # 8GB 机器可用 "4GB"
 
 ## 已不起作用的设置 {#retired}
 
-| 设置 | 说明 |
+以下设置已不再生效，各自的处理见表。
+
+??? note "已退役的设置（0.25.0、0.27.0）"
+
+    | 设置 | 说明 |
+    |---|---|
+    | `[storage].publish` | 0.25.0 起所有写入都发布进湖目录；保留它不会报错 |
+    | `[datasets].planned`、`[datasets].planner_only` | 试验期的设置，0.25.0 起覆盖规划总是生效；保留只会告警 |
+    | `[futures]` 下的 `minute_enabled`、`minute_products`、`minute_contracts`、`minute_max_contracts` | 0.27.0 起期货分钟线（`futures_minute_bars`）已删除：新浪只保留每个合约最近约两个交易日的分钟线，无法回补；保留不会报错 |
+    | 日更分组里的 `northbound_flows`、`futures_minute_bars` | 0.27.0 起不再是日更步骤，加载时跳过并提示删掉。北向资金净额的交易所数据在 2024-08-16 之后停发，已存历史照常可查 |
+
+## 下一步 {#next}
+
+| 想做什么 | 去看 |
 |---|---|
-| `[storage].publish` | 0.25.0 起所有写入都发布进湖目录；保留它不会报错 |
-| `[datasets].planned`、`[datasets].planner_only` | 试验期的设置，0.25.0 起覆盖规划总是生效；保留只会告警 |
-| `[futures]` 下的 `minute_enabled`、`minute_products`、`minute_contracts`、`minute_max_contracts` | 0.27.0 起期货分钟线（`futures_minute_bars`）已删除：新浪只保留每个合约最近约两个交易日的分钟线，无法回补；保留不会报错 |
-| 日更分组里的 `northbound_flows`、`futures_minute_bars` | 0.27.0 起不再是日更步骤，加载时跳过并提示删掉。北向资金净额的交易所数据在 2024-08-16 之后停发，已存历史照常可查 |
+| 建湖并跑通第一条查询 | [快速开始](quickstart.md) |
+| 设置每天自动更新、处理缺口 | [日常更新](../operations/runbook.md) |
+| 运行出错时排查 | [故障排查](../operations/troubleshooting.md) |

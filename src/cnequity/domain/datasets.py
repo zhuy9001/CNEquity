@@ -21,7 +21,8 @@ from cnequity.domain import evidence_rules
 from cnequity.domain.central_banks import CENTRAL_BANK_RATES_VIEW
 from cnequity.domain.flash_news import FLASH_FROM_NEWS
 from cnequity.domain.holidays_cn import exchange_may_open
-from cnequity.domain.membership import index_members_as_of
+from cnequity.domain.industry_views import INDUSTRY_CROSSWALK_VIEW, INDUSTRY_TAXONOMY_VIEW
+from cnequity.domain.membership import INDEX_MEMBERS_AS_OF_SQL, index_members_as_of
 
 # Re-export the storage contract from the registry module for callers that
 # already use ``domain.datasets`` as their metadata entry point.
@@ -35,6 +36,7 @@ from cnequity.domain.pit import (  # noqa: F401
 )
 from cnequity.domain.value_rules import NO_RULES, ValueRules
 from cnequity.i18n import N_
+from equitylake_core.coverage import Coverage
 from equitylake_core.partitions import Granularity, partition_value
 from equitylake_core.spec import CarriedEvidence, EvidenceRule, ExtraView, ReadAlso
 
@@ -49,19 +51,15 @@ Layer = Literal["curated", "derived"]
 # ``DatasetSpec`` (rather than in a second registry) so a caller that already
 # imports the public registry can discover the complete data contract without
 # learning about another configuration file.  The aliases are intentionally
-# open-ended at runtime: downstream applications may carry a newer contract
-# level while still reading an older cnequity release.  ``domain.contracts``
+# open-ended at runtime: downstream applications may carry newer values while
+# still reading an older cnequity release.  ``domain.contracts``
 # performs the strict validation for the values understood by this release.
-ContractLevel = str
 # ``PitMode`` controls a query; ``PitQuality`` describes the evidence carried
 # by a row/dataset.  ``PitGrade`` is retained as a 0.x contract alias below.
 PitGrade = str
-CompatibilityContract = str | Mapping[str, str]
 UnitContract = str | Mapping[str, str]
 
 DEFAULT_SCHEMA_VERSION = 1
-DEFAULT_CONTRACT_LEVEL = "stable"
-DEFAULT_COMPATIBILITY = "additive"
 
 
 # Research-use classification, orthogonal to ``Layer`` (which is a storage
@@ -106,9 +104,208 @@ TIER_LABELS: dict[Tier, str] = {
 }
 
 
+#: Coverage of a dataset owed only its newest state (see ``DatasetSpec.coverage``).
+LATEST_ONLY = Coverage("session", by="write")
+
 #: Where the lake's live history begins: the default backfill floor, and
 #: where a dense dataset's watermark looks for its first hole.
 BACKFILL_START = date(2016, 1, 1)
+
+
+@dataclass(frozen=True)
+class Backfill:
+    """How ``cne backfill`` splits and runs a window of one dataset."""
+
+    # Calendar days of history one backfill sub-run may cover. None = one run
+    # for the whole window, which is what every daily-cadence dataset wants.
+    #
+    # Set it where a full window's staging would not fit in memory: compact
+    # reads *every* staging file of a run into one frame. Prefer
+    # ``backfill_chunk_symbols`` for tip-paged sources (see below) — date
+    # slices re-walk the same tip→start pages on every chunk.
+    backfill_chunk_days: int | None = None
+    # Symbols per backfill sub-run for tip-paged sources (TDX intraday pages
+    # backwards from today). None = do not symbol-chunk.
+    #
+    # Date-chunking a tip-paged source is catastrophically wasteful: each
+    # slice still has to walk tip → slice_start before any in-window row
+    # appears, so a 15-slice CSI300 1m seed paid ~8× the wire traffic of one
+    # tip→horizon walk. Symbol chunks keep one walk per name and still bound
+    # compact memory (200 × 240 × 95 ≈ 4.6M rows of 1m per sub-run).
+    backfill_chunk_symbols: int | None = None
+    # What `cne backfill` accepts beyond a window and a symbol list. The
+    # command looks these up instead of naming datasets; see
+    # ``cnequity.orchestrator.backfill_request``.
+    #
+    # ``--source`` values that replace the configured source for one run.
+    backfill_source_overrides: tuple[str, ...] = ()
+    # How ``--refetch`` reaches the run, or None when it does not apply:
+    # ``scope`` — the step reads it from the backfill window and ignores its
+    # receipts; ``checkpoint`` — the date checkpoint is reset once;
+    # ``derivatives`` — exchange files are downloaded again.
+    backfill_refetch: str | None = None
+    # ``--workers`` above 1: dates advance on parallel lanes.
+    backfill_parallel_dates: bool = False
+    # ``--symbols`` is carried on the backfill window, which the step reads;
+    # otherwise it overrides the dataset's configured scope for the run.
+    backfill_symbols_in_window: bool = False
+
+
+@dataclass(frozen=True)
+class Reconcile:
+    """How much already-covered history an incremental run re-reads."""
+
+    # Number of already-covered observations to reconcile on every
+    # incremental run. A non-zero value deliberately re-reads the tail
+    # instead of assuming a source will never revise a settled row. The
+    # default keeps legacy append-only behaviour for sparse/event datasets.
+    reconciliation_lookback_days: int = 0
+    # A second, shorter window for feeds whose full reconciliation is expensive
+    # enough that paying it on every run is the dominant cost of their job.
+    # ``announcement_index`` re-reads 30 days of CNINFO every sweep — ~40,000
+    # records over ~1,350 pages at 30 rows a page, which the endpoint will not
+    # widen — to pick up the few indexed late. Measured against the source: a
+    # 3-, 7- and 14-day-old day each returned exactly what the lake already
+    # held, while a 21-day-old day returned 21 more rows out of 5,932. So the
+    # deep tail does real work and cannot be dropped; it just need not be
+    # walked every run. 0 disables tiering.
+    shallow_reconciliation_lookback_days: int = 0
+    # ``trading_day`` counts exchange sessions through the watermark; the
+    # calendar form is useful for feeds whose date axis is not a market
+    # session. The name says ``days`` for API compatibility, but the unit is
+    # explicit so a weekend cannot accidentally consume a reconciliation slot.
+    reconciliation_lookback_mode: Literal["calendar", "trading_day"] = "calendar"
+
+
+@dataclass(frozen=True)
+class Sources:
+    """Where one dataset's rows come from: its source chain.
+
+    ``backfill_source`` names an external historical source that can replay
+    the dataset even though daily ``fetch_semantics`` is ``snapshot`` (e.g.
+    valuation_metrics: EastMoney live snapshot daily, baostock for history).
+    ``cne backfill`` is allowed for snapshot datasets only when it is set.
+    """
+
+    # Which upstream the daily path actually reads, and what it falls back to.
+    # Kept in the registry rather than in prose because the prose drifted: the
+    # published source table had `sector_bars` on EastMoney long after it moved
+    # to 同花顺, and `fund_flow` in the wrong schedule group entirely. Anything
+    # generated from here — the README data table, the docs — cannot say
+    # something the code does not do, and a test asserts the pairing.
+    primary_source: str = ""
+    backup_source: str | None = None
+    # What the backup cannot reach. A backup exists for availability — if the
+    # primary is down, 70% of the market beats nothing — but a reader deciding
+    # whether to trust a degraded day needs to know *which* 30%, and a gate
+    # asking "is this dataset covered" must not read a partial backup as a
+    # whole one. Prose in a comment drifts; this is read by the resilience
+    # report and asserted against the adapters.
+    backup_gaps: tuple[str, ...] = ()
+    backfill_source: str | None = None
+    # A history source that needs the user's own credentials (Tushare). It
+    # makes the dataset replayable only for a config that has them; without
+    # one, and wherever no config is at hand, the dataset stays snapshot-only,
+    # so a lake without a token is never told to backfill what it cannot.
+    keyed_backfill_source: str | None = None
+    keyed_backfill_floor: date | None = None
+    # The rest of the recovery chain: sources that legitimately write rows to
+    # this dataset without being any of the three roles above.
+    #
+    # Three slots described the design when a dataset had one vendor, one
+    # independent peer and one history source. `daily_bars` no longer does: a
+    # tip key that TDX misses is chased through the exchange board files, the
+    # BSE board, EastMoney's clist and kline, Sina and THS in turn, and each of
+    # them stamps its own `source` on the rows it lands. All eight are real
+    # dependencies, so the audit was right to report the undeclared ones
+    # (`unrouted_source`) and the failure-domain report was right to miss them.
+    #
+    # Deliberately a separate field rather than a flat ordered list: primary,
+    # backup and backfill carry distinct meaning that the gates read — the
+    # backup gate asks whether the *backup* is independent of the *primary*,
+    # and flattening the roles would make that question unanswerable.
+    supplementary_sources: tuple[str, ...] = ()
+    # Sources that reach curated only through an explicit, operator-invoked
+    # repair (`cne backfill … --*-repair`, `cne ths-official …`). Their terms
+    # apply to the rows they land, so the compliance matrix must speak for
+    # them; they are not part of any automatic route, so the resilience report
+    # must not count them as a fallback. That distinction is why this is its
+    # own field rather than another `supplementary_sources` entry.
+    repair_sources: tuple[str, ...] = ()
+    # ``(capture source, request-scope prefix, row label)``: a step may derive
+    # rows from one source's exact wire capture and stamp them with a weaker
+    # label so strict PIT excludes them (reconstructed original disclosures).
+    # The raw-archive publish check admits exactly these labels, and only for
+    # captures whose request scope starts with the prefix.
+    reconstructed_sources: tuple[tuple[str, str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class Canonical:
+    """Which of several observations of one key wins, and what else a merge keeps.
+
+    Read by ``domain/canonical``, the storage merge and the DuckDB views.
+    """
+
+    # The versioned name of the rule, recorded with every compaction. Change
+    # the version when changing precedence, not for a new observation.
+    policy: str = "observation_recency_v1"
+    # An authority ordering that outranks recency (a later fetch is normally
+    # a correction; where it can be a worse answer, this says which wins).
+    evidence_rule: EvidenceRule | None = None
+    # Evidence the winning row inherits from an earlier one of the same terms.
+    carried_evidence: CarriedEvidence | None = None
+    # Columns whose equal values must share a file for the merge to be right;
+    # empty means the primary key. Wider when rows of different keys are
+    # judged together (one source's book, one corporate event).
+    merge_group: tuple[str, ...] = ()
+    # Sources whose rows, where any exists in a ``merge_group``, replace
+    # rather than merge with every other source's rows in that group.
+    authoritative_sources: tuple[str, ...] = ()
+    # Sources that file 送股 and 转增 together as one ``bonus`` ratio. Where
+    # another source splits the same distribution, their combined row is
+    # dropped rather than stored beside the split.
+    combined_share_sources: tuple[str, ...] = ()
+
+
+#: The default: the latest observation of a key wins.
+OBSERVATION_RECENCY = Canonical()
+
+
+@dataclass(frozen=True)
+class ReadRules:
+    """What ``query.load`` offers on top of a plain read of one dataset."""
+
+    # ``adjust=`` joins ``adj_factors``: per-share prices stored unadjusted.
+    adjustable: bool = False
+    # ``universe=`` / ``profile=`` filter the rows by a research universe.
+    universe_filter: bool = False
+    # ``adjust="total_return"`` also reinvests fund distributions.
+    total_return: bool = False
+    # Why ``adjust=`` is refused outright rather than ignored.
+    adjust_refusal: str | None = None
+    # The query date column holds report-period labels (``2024Q1``), so
+    # ``start``/``end`` select the quarters they fall in.
+    quarter_label_dates: bool = False
+    # Another dataset whose rows a read of this one includes.
+    read_also: ReadAlso | None = None
+    # ``as_of=`` on a dataset that is not point-in-time: which rows held then.
+    as_of_rows: Callable[[pl.DataFrame, date], pl.DataFrame] | None = None
+    # The same rule as a SQL table macro over the dataset's view.
+    as_of_sql: str | None = None
+    # Coverage starts and ends at rows that are a print (the ``traded_only``
+    # scan): an edge session can hold nothing but zero-volume placeholders.
+    coverage_traded_only: bool = False
+    # The catalog reports coverage only up to the last session before the first
+    # missing one. For derived dense series, where a hole means the derive has
+    # not caught up; not for fetched bars, whose history has real closures.
+    coverage_end_contiguous: bool = False
+
+
+#: A dataset read as stored.
+NO_READ_RULES = ReadRules()
+#: Per-share prices stored unadjusted, so ``adjust=`` applies.
+ADJUSTABLE = ReadRules(adjustable=True)
 
 
 @dataclass(frozen=True)
@@ -154,11 +351,6 @@ class DatasetSpec:
         field below). ``pit`` and ``pit_grade`` are read from it: a ``strict``
         or ``reconstructed`` dataset is point-in-time — ``load()`` requires
         ``as_of`` and filters on ``announce_date``.
-    backfill_source:
-        Name of an external historical source that can replay this dataset even
-        though daily ``fetch_semantics`` is ``snapshot`` (e.g. valuation_metrics:
-        EastMoney live snapshot daily, baostock for history). ``cne backfill``
-        is allowed for snapshot datasets only when this is set.
     required:
         When False, an empty curated root is a warning (not an error) and does
         not alone make ``lake_health`` UNHEALTHY. Use for registered datasets
@@ -227,57 +419,8 @@ class DatasetSpec:
     date_col: str | None = None
     fetch_semantics: FetchSemantics = "by_date"
     watermark: bool = True
-    # Which upstream the daily path actually reads, and what it falls back to.
-    # Kept in the registry rather than in prose because the prose drifted: the
-    # published source table had `sector_bars` on EastMoney long after it moved
-    # to 同花顺, and `fund_flow` in the wrong schedule group entirely. Anything
-    # generated from here — the README data table, the docs — cannot say
-    # something the code does not do, and a test asserts the pairing.
-    primary_source: str = ""
-    backup_source: str | None = None
-    # What the backup cannot reach. A backup exists for availability — if the
-    # primary is down, 70% of the market beats nothing — but a reader deciding
-    # whether to trust a degraded day needs to know *which* 30%, and a gate
-    # asking "is this dataset covered" must not read a partial backup as a
-    # whole one. Prose in a comment drifts; this is read by the resilience
-    # report and asserted against the adapters.
-    backup_gaps: tuple[str, ...] = ()
-    backfill_source: str | None = None
-    # A history source that needs the user's own credentials (Tushare). It
-    # makes the dataset replayable only for a config that has them; without
-    # one, and wherever no config is at hand, the dataset stays snapshot-only,
-    # so a lake without a token is never told to backfill what it cannot.
-    keyed_backfill_source: str | None = None
-    keyed_backfill_floor: date | None = None
-    # The rest of the recovery chain: sources that legitimately write rows to
-    # this dataset without being any of the three roles above.
-    #
-    # Three slots described the design when a dataset had one vendor, one
-    # independent peer and one history source. `daily_bars` no longer does: a
-    # tip key that TDX misses is chased through the exchange board files, the
-    # BSE board, EastMoney's clist and kline, Sina and THS in turn, and each of
-    # them stamps its own `source` on the rows it lands. All eight are real
-    # dependencies, so the audit was right to report the undeclared ones
-    # (`unrouted_source`) and the failure-domain report was right to miss them.
-    #
-    # Deliberately a separate field rather than a flat ordered list: primary,
-    # backup and backfill carry distinct meaning that the gates read — the
-    # backup gate asks whether the *backup* is independent of the *primary*,
-    # and flattening the roles would make that question unanswerable.
-    supplementary_sources: tuple[str, ...] = ()
-    # Sources that reach curated only through an explicit, operator-invoked
-    # repair (`cne backfill … --*-repair`, `cne ths-official …`). Their terms
-    # apply to the rows they land, so the compliance matrix must speak for
-    # them; they are not part of any automatic route, so the resilience report
-    # must not count them as a fallback. That distinction is why this is its
-    # own field rather than another `supplementary_sources` entry.
-    repair_sources: tuple[str, ...] = ()
-    # ``(capture source, request-scope prefix, row label)``: a step may derive
-    # rows from one source's exact wire capture and stamp them with a weaker
-    # label so strict PIT excludes them (reconstructed original disclosures).
-    # The raw-archive publish check admits exactly these labels, and only for
-    # captures whose request scope starts with the prefix.
-    reconstructed_sources: tuple[tuple[str, str, str], ...] = ()
+    # Where the rows come from (see ``Sources``).
+    sources: Sources = Sources()
     # How far the freshest data may lag the last trading day before it is
     # flagged STALE. For session datasets this is a count of exchange sessions,
     # so a Friday watermark checked on Monday is one day, not three, and a
@@ -293,39 +436,8 @@ class DatasetSpec:
     history_horizon_days: int | None = None
     history_floor_date: date | None = None
     source_retired_date: date | None = None
-    # Calendar days of history one backfill sub-run may cover. None = one run
-    # for the whole window, which is what every daily-cadence dataset wants.
-    #
-    # Set it where a full window's staging would not fit in memory: compact
-    # reads *every* staging file of a run into one frame. Prefer
-    # ``backfill_chunk_symbols`` for tip-paged sources (see below) — date
-    # slices re-walk the same tip→start pages on every chunk.
-    backfill_chunk_days: int | None = None
-    # Symbols per backfill sub-run for tip-paged sources (TDX intraday pages
-    # backwards from today). None = do not symbol-chunk.
-    #
-    # Date-chunking a tip-paged source is catastrophically wasteful: each
-    # slice still has to walk tip → slice_start before any in-window row
-    # appears, so a 15-slice CSI300 1m seed paid ~8× the wire traffic of one
-    # tip→horizon walk. Symbol chunks keep one walk per name and still bound
-    # compact memory (200 × 240 × 95 ≈ 4.6M rows of 1m per sub-run).
-    backfill_chunk_symbols: int | None = None
-    # What `cne backfill` accepts beyond a window and a symbol list. The
-    # command looks these up instead of naming datasets; see
-    # ``cnequity.orchestrator.backfill_request``.
-    #
-    # ``--source`` values that replace the configured source for one run.
-    backfill_source_overrides: tuple[str, ...] = ()
-    # How ``--refetch`` reaches the run, or None when it does not apply:
-    # ``scope`` — the step reads it from the backfill window and ignores its
-    # receipts; ``checkpoint`` — the date checkpoint is reset once;
-    # ``derivatives`` — exchange files are downloaded again.
-    backfill_refetch: str | None = None
-    # ``--workers`` above 1: dates advance on parallel lanes.
-    backfill_parallel_dates: bool = False
-    # ``--symbols`` is carried on the backfill window, which the step reads;
-    # otherwise it overrides the dataset's configured scope for the run.
-    backfill_symbols_in_window: bool = False
+    # How ``cne backfill`` runs over this dataset (see ``Backfill``).
+    backfill: Backfill = Backfill()
     # Bar frequency for intraday datasets ("1m", "5m"), None for everything
     # else. One dataset holds exactly one frequency, so this is also what marks
     # a dataset as intraday — steps, audit checks and the reader all derive the
@@ -368,14 +480,9 @@ class DatasetSpec:
     # are fetched or written.
     # ------------------------------------------------------------------
     schema_version: int = DEFAULT_SCHEMA_VERSION
-    contract_level: ContractLevel = DEFAULT_CONTRACT_LEVEL
     # ``None`` means infer from the query/date axis (or ``list_date`` for the
     # merge-style instruments table and ``announce_date`` for PIT tables).
     availability_col: str | None = None
-    # ``additive`` is the compatibility policy used by the existing curated
-    # schemas: adding a nullable column is safe; removing/changing a column,
-    # primary key, unit, PIT, or history meaning is not.
-    compatibility: CompatibilityContract = DEFAULT_COMPATIBILITY
     # A scalar is useful for identity/event datasets, while mappings name the
     # units of individual measures (prices, shares, amounts, ratios, ...).
     unit_contract: UnitContract | None = None
@@ -387,35 +494,12 @@ class DatasetSpec:
     # ``pit`` flag and the ``pit_grade`` spelling of exported 0.x contracts
     # are derived from it; they used to be declared alongside and had to agree.
     pit_quality: PitQuality | None = None
-    # Number of already-covered observations to reconcile on every
-    # incremental run. A non-zero value deliberately re-reads the tail
-    # instead of assuming a source will never revise a settled row. The
-    # default keeps legacy append-only behaviour for sparse/event datasets.
-    reconciliation_lookback_days: int = 0
-    # A second, shorter window for feeds whose full reconciliation is expensive
-    # enough that paying it on every run is the dominant cost of their job.
-    # ``announcement_index`` re-reads 30 days of CNINFO every sweep — ~40,000
-    # records over ~1,350 pages at 30 rows a page, which the endpoint will not
-    # widen — to pick up the few indexed late. Measured against the source: a
-    # 3-, 7- and 14-day-old day each returned exactly what the lake already
-    # held, while a 21-day-old day returned 21 more rows out of 5,932. So the
-    # deep tail does real work and cannot be dropped; it just need not be
-    # walked every run. 0 disables tiering.
-    shallow_reconciliation_lookback_days: int = 0
-    # ``trading_day`` counts exchange sessions through the watermark; the
-    # calendar form is useful for feeds whose date axis is not a market
-    # session. The name says ``days`` for API compatibility, but the unit is
-    # explicit so a weekend cannot accidentally consume a reconciliation slot.
-    reconciliation_lookback_mode: Literal["calendar", "trading_day"] = "calendar"
-    # Whether a source promises immutable rows once observed.  This is kept
-    # separate from the schema ``compatibility`` policy: a schema can be
-    # additive while the upstream still revises a settled business key.  A
-    # true value permits append-oriented consumers to skip a reconciliation
+    # How much settled history each incremental run re-reads (see ``Reconcile``).
+    reconcile: Reconcile = Reconcile()
+    # Whether a source promises immutable rows once observed, even where the
+    # upstream could revise a settled business key.  A true value permits append-oriented consumers to skip a reconciliation
     # sweep; all datasets whose source can correct/restate rows leave it false.
     append_only: bool = False
-    # Default TTL for source-empty evidence when a caller has no more specific
-    # deployment setting. Config.negative_evidence_ttl_days overrides it.
-    negative_evidence_ttl_days: int = 7
     # Whether one row's date axis is an exchange session or a natural calendar
     # day. Disclosure and news feeds publish on weekends and holidays, so their
     # incremental walk steps day by day and a session-free day that returns
@@ -453,61 +537,16 @@ class DatasetSpec:
     # reader has no other way to tell them apart. Stamped on every row as
     # ``data_version`` (see ``domain.schemas.data_version_for``).
     data_version: str = "v1"
-    # What ``query.load`` offers on top of a plain read. They used to be names
-    # written into the reader.
-    #
-    # ``adjust=`` joins ``adj_factors``: per-share prices stored unadjusted.
-    adjustable: bool = False
-    # ``universe=`` / ``profile=`` filter the rows by a research universe.
-    universe_filter: bool = False
-    # ``adjust="total_return"`` also reinvests fund distributions.
-    total_return: bool = False
-    # Why ``adjust=`` is refused outright rather than ignored.
-    adjust_refusal: str | None = None
-    # The query date column holds report-period labels (``2024Q1``), so
-    # ``start``/``end`` select the quarters they fall in.
-    quarter_label_dates: bool = False
-    # Another dataset whose rows a read of this one includes.
-    read_also: ReadAlso | None = None
-    # ``as_of=`` on a dataset that is not point-in-time: which rows held then.
-    as_of_rows: Callable[[pl.DataFrame, date], pl.DataFrame] | None = None
-    # Coverage starts and ends at rows that are a print (the ``traded_only``
-    # scan): an edge session can hold nothing but zero-volume placeholders.
-    coverage_traded_only: bool = False
-    # The catalog reports coverage only up to the last session before the first
-    # missing one. For derived dense series, where a hole means the derive has
-    # not caught up; not for fetched bars, whose history has real closures.
-    coverage_end_contiguous: bool = False
-    # How the dataset's time is cut into the cells it owes, where that cannot
-    # be told from the fields above (``quality.planned_coverage.coverage_of``
-    # has the rule that reads them). ``week`` and ``quarter``: one value per
-    # period, dated to a day inside it. ``day``: a feed walked by trading day
-    # whose rows also fall on weekends. ``latest``: only the newest state is
+    # What ``query.load`` offers on top of a plain read (see ``ReadRules``).
+    read: ReadRules = NO_READ_RULES
+    # The cells the dataset owes, where they cannot be told from the fields
+    # above (``quality.planned_coverage.coverage_of`` has the rule that reads
+    # them). Declared without ``start``/``end``: those come from the source's
+    # history bounds and the config. ``LATEST_ONLY``: only the newest state is
     # owed, because readers take the last one on or before their date and a
-    # day without a capture is not a hole.
-    cells: Literal["session", "day", "week", "quarter", "latest"] | None = None
-    # The column naming the entity a cell is owed for, for a dataset owed once
-    # per entity per period rather than once per period: a day that has some
-    # of its rows is then still owed the rest.
-    cells_by: str | None = None
-    # A SQL condition a row must meet to cover its cell, where the dataset
-    # keeps rows that do not (a zero-volume bar is not a print).
-    cells_count: str | None = None
-    # The datasets a derived dataset is computed from. A period is owed only
-    # once each of them has answered it, so a derivation is not asked for days
-    # its inputs do not reach (5m bars before their source horizon).
-    derived_from: tuple[str, ...] = ()
-    # Days after a cell's last day before an empty answer for it is final.
-    # One given sooner stands only until the next ask, so the cell is asked
-    # again on every run until then.
-    cells_settle_days: int = 0
-    # Sources that file 送股 and 转增 together as one ``bonus`` ratio. Where
-    # another source splits the same distribution, their combined row is
-    # dropped rather than stored beside the split.
-    combined_share_sources: tuple[str, ...] = ()
-    # Rows keep arriving through the day (a feed published as it happens), so
-    # a day that has not ended is owed even though it already holds rows.
-    cells_open_day: bool = False
+    # day without a capture is not a hole. A derived dataset names its
+    # ``inputs``, so a period is owed only once each of them has answered it.
+    coverage: Coverage | None = None
     # Receipt metadata a new revision inherits from the previous one when its
     # writer does not restate it: facts about the dataset, not about one run.
     carried_receipt_metadata: tuple[str, ...] = ()
@@ -515,24 +554,8 @@ class DatasetSpec:
     # source's own state that is not stored rows but would cost a refetch to
     # lose. Their top-level parquet files are copied.
     snapshot_meta_dirs: tuple[str, ...] = ()
-    # Which of several observations of one key wins, and what else a merge
-    # keeps (``domain/canonical``, the storage merge, the DuckDB views).
-    #
-    # The versioned name of the rule, recorded with every compaction. Change
-    # the version when changing precedence, not for a new observation.
-    canonical_policy: str = "observation_recency_v1"
-    # An authority ordering that outranks recency (a later fetch is normally
-    # a correction; where it can be a worse answer, this says which wins).
-    evidence_rule: EvidenceRule | None = None
-    # Evidence the winning row inherits from an earlier one of the same terms.
-    carried_evidence: CarriedEvidence | None = None
-    # Columns whose equal values must share a file for the merge to be right;
-    # empty means the primary key. Wider when rows of different keys are
-    # judged together (one source's book, one corporate event).
-    merge_group: tuple[str, ...] = ()
-    # Sources whose rows, where any exists in a ``merge_group``, replace
-    # rather than merge with every other source's rows in that group.
-    authoritative_sources: tuple[str, ...] = ()
+    # Which of several observations of one key wins (see ``Canonical``).
+    canonical: Canonical = OBSERVATION_RECENCY
 
     @property
     def pit(self) -> bool:
@@ -555,32 +578,31 @@ class DatasetSpec:
 
         if self.schema_version < 1:
             raise ValueError("schema_version must be >= 1")
-        if self.reconciliation_lookback_days < 0:
+        if self.reconcile.reconciliation_lookback_days < 0:
             raise ValueError("reconciliation_lookback_days must be >= 0")
-        if self.backfill_refetch not in (None, "scope", "checkpoint", "derivatives"):
-            raise ValueError(f"unknown backfill_refetch: {self.backfill_refetch!r}")
-        if self.shallow_reconciliation_lookback_days < 0:
+        if self.backfill.backfill_refetch not in (None, "scope", "checkpoint", "derivatives"):
+            raise ValueError(f"unknown backfill_refetch: {self.backfill.backfill_refetch!r}")
+        if self.reconcile.shallow_reconciliation_lookback_days < 0:
             raise ValueError("shallow_reconciliation_lookback_days must be >= 0")
         if (
-            self.shallow_reconciliation_lookback_days
-            and self.shallow_reconciliation_lookback_days >= self.reconciliation_lookback_days
+            self.reconcile.shallow_reconciliation_lookback_days
+            and self.reconcile.shallow_reconciliation_lookback_days
+            >= self.reconcile.reconciliation_lookback_days
         ):
             raise ValueError(
                 "shallow_reconciliation_lookback_days must be shorter than the full window"
             )
-        if self.reconciliation_lookback_mode not in {"calendar", "trading_day"}:
+        if self.reconcile.reconciliation_lookback_mode not in {"calendar", "trading_day"}:
             raise ValueError("reconciliation_lookback_mode must be 'calendar' or 'trading_day'")
         if not isinstance(self.append_only, bool):
             raise ValueError("append_only must be a bool")
-        if self.append_only and self.reconciliation_lookback_days:
+        if self.append_only and self.reconcile.reconciliation_lookback_days:
             raise ValueError("append_only datasets cannot have a reconciliation lookback")
-        if self.negative_evidence_ttl_days < 0:
-            raise ValueError("negative_evidence_ttl_days must be >= 0")
         if self.session_scope not in {"session", "calendar"}:
             raise ValueError("session_scope must be 'session' or 'calendar'")
 
         if self.pit_quality is None:
-            if self.fetch_semantics == "snapshot" and not self.backfill_source:
+            if self.fetch_semantics == "snapshot" and not self.sources.backfill_source:
                 quality: PitQuality = "snapshot_only"
             else:
                 # Non-PIT by-date data makes no PIT quality claim. This used to
@@ -618,9 +640,6 @@ class DatasetSpec:
         elif isinstance(self.unit_contract, Mapping):
             object.__setattr__(self, "unit_contract", dict(self.unit_contract))
 
-        if isinstance(self.compatibility, Mapping):
-            object.__setattr__(self, "compatibility", dict(self.compatibility))
-
     @property
     def query_date_col(self) -> str | None:
         return self.date_col or self.partition_col
@@ -628,12 +647,12 @@ class DatasetSpec:
     @property
     def reconciliation_lookback(self) -> int:
         """Compatibility alias for callers that omit the ``_days`` suffix."""
-        return self.reconciliation_lookback_days
+        return self.reconcile.reconciliation_lookback_days
 
     @property
     def reconciliation_lookback_basis(self) -> str:
         """Compatibility alias for the explicit lookback unit."""
-        return self.reconciliation_lookback_mode
+        return self.reconcile.reconciliation_lookback_mode
 
     def earliest_available(self, today: date, *, trading_days_per_year: int = 242) -> date | None:
         """Rough calendar date before which the source serves nothing.
@@ -658,11 +677,13 @@ class DatasetSpec:
         """Intersect the dataset's source capability with this lake's history."""
         start, end = self.earliest_available(today), self.source_retired_date
         if (
-            self.keyed_backfill_floor is not None
-            and self.keyed_backfill_source
-            and keyed_source_ready(self.keyed_backfill_source, config)
+            self.sources.keyed_backfill_floor is not None
+            and self.sources.keyed_backfill_source
+            and keyed_source_ready(self.sources.keyed_backfill_source, config)
         ):
-            start = max(start or self.keyed_backfill_floor, self.keyed_backfill_floor)
+            start = max(
+                start or self.sources.keyed_backfill_floor, self.sources.keyed_backfill_floor
+            )
         begins = getattr(config, "history_from", {}).get(self.name)
         ends = getattr(config, "history_until", {}).get(self.name)
         if begins is not None:
@@ -712,19 +733,21 @@ _SPECS = [
     # path to a survivorship-free universe.
     DatasetSpec(
         "instruments",
-        canonical_policy="instrument_identity_merge_v1",
+        canonical=Canonical("instrument_identity_merge_v1"),
         support="core",
-        primary_source="tdx_protocol",
-        backup_source="baostock",
-        # TDX serves SH/SZ only, so the Beijing board is where BJ names enter
-        # the catalogue — it is the exchange's own listing and the only source
-        # here that carries 证券简称 for it. Sina's code-space sweep names what
-        # is left: recovered delistings, and any BJ code the board has dropped.
-        supplementary_sources=("bse", "sina"),
+        sources=Sources(
+            primary_source="tdx_protocol",
+            backup_source="baostock",
+            # TDX serves SH/SZ only, so the Beijing board is where BJ names enter
+            # the catalogue — it is the exchange's own listing and the only source
+            # here that carries 证券简称 for it. Sina's code-space sweep names what
+            # is left: recovered delistings, and any BJ code the board has dropped.
+            supplementary_sources=("bse", "sina"),
+            backfill_source="baostock",
+        ),
         tier="L0",
         partition_col=None,
         watermark=False,
-        backfill_source="baostock",
     ),
     # Every name a security has carried, with its dates (Tushare namechange,
     # filled by `cne backfill name_history`, never daily). The names are the
@@ -734,7 +757,7 @@ _SPECS = [
     DatasetSpec(
         "name_history",
         support="extended",
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L0",
         partition_col=None,
         date_col="start_date",
@@ -769,7 +792,7 @@ _SPECS = [
             "net_amount": "CNY",
         },
         session_rows=True,
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -791,7 +814,7 @@ _SPECS = [
             "first_conversion_price": "CNY/share",
             "conversion_price": "CNY/share",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L0",
         partition_col=None,
         date_col="value_date",
@@ -821,7 +844,7 @@ _SPECS = [
             "volume": "bond",
             "amount": "CNY",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L1",
         partition_col="trade_date",
         partition_granularity="month",
@@ -841,7 +864,7 @@ _SPECS = [
             "after_ratio": "percent",
             "avg_price": "CNY/share",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L2",
         partition_col="ann_date",
         partition_granularity="year",
@@ -860,7 +883,7 @@ _SPECS = [
             "price_high": "CNY/share",
             "price_low": "CNY/share",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L2",
         partition_col="ann_date",
         partition_granularity="year",
@@ -872,7 +895,7 @@ _SPECS = [
     DatasetSpec(
         "pledge_stats",
         # Tushare dates each week's statistics to its Friday.
-        cells="week",
+        coverage=Coverage("week", column="end_date"),
         support="best_effort",
         unit_contract={
             "unrestricted_pledged_shares": "share",
@@ -880,7 +903,7 @@ _SPECS = [
             "total_shares": "share",
             "pledge_ratio": "percent",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L8",
         partition_col="end_date",
         required=False,
@@ -915,7 +938,7 @@ _SPECS = [
             "winner_rate": "percent",
         },
         session_rows=True,
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -936,7 +959,7 @@ _SPECS = [
             "buy_amount": "CNY",
             "sell_amount": "CNY",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="year",
@@ -960,7 +983,7 @@ _SPECS = [
             "total_market_cap": "CNY",
             "turnover_rate": "percent",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -981,7 +1004,7 @@ _SPECS = [
             "short_open_interest": "contract",
             "short_change": "contract",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L9",
         partition_col="trade_date",
         required=False,
@@ -992,7 +1015,7 @@ _SPECS = [
     DatasetSpec(
         "earnings_forecasts",
         # Announcements are also dated to Saturdays.
-        cells="day",
+        coverage=Coverage("day", column="ann_date"),
         support="best_effort",
         unit_contract={
             "change_min_pct": "percent",
@@ -1001,7 +1024,7 @@ _SPECS = [
             "net_profit_max": "CNY",
             "prior_net_profit": "CNY",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L2",
         partition_col="ann_date",
         partition_granularity="year",
@@ -1014,14 +1037,14 @@ _SPECS = [
     DatasetSpec(
         "business_segments",
         # Rows are dated to the report period's last day.
-        cells="quarter",
+        coverage=Coverage("quarter", column="period_end"),
         support="best_effort",
         unit_contract={
             "revenue": "source_native",
             "cost": "source_native",
             "gross_profit": "source_native",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L3",
         partition_col="period_end",
         partition_granularity="year",
@@ -1034,7 +1057,7 @@ _SPECS = [
     DatasetSpec(
         "investor_visits",
         support="best_effort",
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L2",
         partition_col="visit_date",
         partition_granularity="year",
@@ -1046,7 +1069,7 @@ _SPECS = [
     DatasetSpec(
         "hot_money_traders",
         support="best_effort",
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col=None,
         date_col="trader",
@@ -1059,7 +1082,7 @@ _SPECS = [
         "hot_money_trades",
         support="best_effort",
         unit_contract={"buy_amount": "CNY", "sell_amount": "CNY", "net_amount": "CNY"},
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -1077,7 +1100,7 @@ _SPECS = [
             "call_volume": "bond",
             "call_amount": "CNY",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L2",
         partition_col=None,
         date_col="ann_date",
@@ -1102,7 +1125,7 @@ _SPECS = [
             "remaining_size": "CNY",
             "total_shares": "share",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L2",
         partition_col="end_date",
         partition_granularity="year",
@@ -1115,7 +1138,7 @@ _SPECS = [
         "convertible_bond_coupons",
         support="best_effort",
         unit_contract={"coupon_rate": "percent"},
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L0",
         partition_col=None,
         date_col="start_date",
@@ -1134,7 +1157,7 @@ _SPECS = [
             "price": "source_native",
             "heat": "source_native",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L7",
         partition_col="trade_date",
         required=False,
@@ -1145,7 +1168,7 @@ _SPECS = [
     DatasetSpec(
         "limit_ladder",
         support="best_effort",
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="year",
@@ -1158,7 +1181,7 @@ _SPECS = [
         "strongest_sectors",
         support="best_effort",
         unit_contract={"pct_change": "percent"},
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="year",
@@ -1178,7 +1201,7 @@ _SPECS = [
             "limit_order_amount": "CNY",
             "max_limit_order_amount": "CNY",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -1203,7 +1226,7 @@ _SPECS = [
             "small_net_amount": "CNY",
             "small_net_rate": "percent",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L4",
         partition_col="trade_date",
         required=False,
@@ -1214,7 +1237,7 @@ _SPECS = [
     DatasetSpec(
         "investor_qa",
         support="best_effort",
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
@@ -1226,9 +1249,9 @@ _SPECS = [
     DatasetSpec(
         "executives",
         # Announcements are also dated to Saturdays.
-        cells="day",
+        coverage=Coverage("day", column="ann_date"),
         support="best_effort",
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L0",
         partition_col="ann_date",
         partition_granularity="year",
@@ -1240,10 +1263,10 @@ _SPECS = [
     DatasetSpec(
         "executive_compensation",
         # ``period_end`` is whatever day a filing names, not a period to walk.
-        cells="latest",
+        coverage=LATEST_ONLY,
         support="best_effort",
         unit_contract={"pay": "CNY", "shares_held": "share"},
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L3",
         partition_col="period_end",
         partition_granularity="year",
@@ -1260,7 +1283,7 @@ _SPECS = [
         value_rules=ValueRules(zero_is_missing=("up_limit", "down_limit")),
         unit_contract={"up_limit": "CNY/share", "down_limit": "CNY/share"},
         session_rows=True,
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L1",
         partition_col="trade_date",
         partition_granularity="month",
@@ -1282,7 +1305,7 @@ _SPECS = [
                 "source_url",
             )
         ),
-        primary_source="exchange",
+        sources=Sources(primary_source="exchange"),
         tier="L0",
         partition_col="as_of_date",
         partition_granularity="year",
@@ -1295,60 +1318,77 @@ _SPECS = [
         "trading_calendar",
         support="core",
         value_rules=ValueRules(non_null=("is_trading",)),
-        primary_source="tdx_protocol",
-        backup_source="exchange",
+        sources=Sources(
+            primary_source="tdx_protocol",
+            backup_source="exchange",
+        ),
         tier="L0",
         partition_col="trade_date",
         partition_granularity="year",
     ),
     DatasetSpec(
         "trading_status",
-        canonical_policy="trading_status_evidence_v1",
-        evidence_rule=evidence_rules.TRADING_STATUS_EVIDENCE,
+        canonical=Canonical(
+            "trading_status_evidence_v1", evidence_rule=evidence_rules.TRADING_STATUS_EVIDENCE
+        ),
         support="core",
         value_rules=ValueRules(non_null=("is_trading", "status")),
-        backfill_symbols_in_window=True,
-        # The exchanges' own boards come first: both publish every listed
-        # security with its OHLC and its 证券简称, which carries the halt
-        # (Shanghai zeroes open/high/low beside a reference close; Shenzhen
-        # repeats the close with zero volume) and the ST designation, and the
-        # BSE board answers Beijing. Against EastMoney on 2026-09-15 ST agreed
-        # on 100.000% and halts on 99.923%, every disagreement a halt the
-        # exchange rule then missed. Since the 2026-09-22 push2 ban they have
-        # supplied the whole market.
-        primary_source="exchange",
-        # Suspensions reconstructed from `daily_bars` interior gaps land under
-        # `derived_bar_gap`/`derived_delisted`; the BSE board and its
-        # announcements are the Beijing route.
-        supplementary_sources=("derived", "bse"),
-        # EastMoney's current-state board, reached through
-        # `tdx_protocol.client.fetch_trading_status` (which only forwards to it;
-        # TDX has no ST or halt feed). Asked only for what the boards leave.
-        backup_source="eastmoney",
+        backfill=Backfill(backfill_symbols_in_window=True),
+        sources=Sources(
+            # The exchanges' own boards come first: both publish every listed
+            # security with its OHLC and its 证券简称, which carries the halt
+            # (Shanghai zeroes open/high/low beside a reference close; Shenzhen
+            # repeats the close with zero volume) and the ST designation, and the
+            # BSE board answers Beijing. Against EastMoney on 2026-09-15 ST agreed
+            # on 100.000% and halts on 99.923%, every disagreement a halt the
+            # exchange rule then missed. Since the 2026-09-22 push2 ban they have
+            # supplied the whole market.
+            primary_source="exchange",
+            # Suspensions reconstructed from `daily_bars` interior gaps land under
+            # `derived_bar_gap`/`derived_delisted`; the BSE board and its
+            # announcements are the Beijing route.
+            supplementary_sources=("derived", "bse"),
+            # EastMoney's current-state board, reached through
+            # `tdx_protocol.client.fetch_trading_status` (which only forwards to it;
+            # TDX has no ST or halt feed). Asked only for what the boards leave.
+            backup_source="eastmoney",
+            backfill_source="baostock",
+        ),
         tier="L0",
         partition_col="trade_date",
-        partition_granularity="month",
+        # A year per file: about 1.3 million rows a year compress to ~0.1 MB,
+        # so month files were 391 files of ~17 KB. Rows are written in key
+        # order (symbol first), so one symbol's history is one short range per
+        # year: 45 → 31 ms to read it through the catalog (2026-12-08).
+        partition_granularity="year",
+        schema_version=2,
         # EastMoney's daily ST board is a live current-state snapshot; the
         # dedicated backfill path uses baostock history.  Marking the daily
         # contract as by_date would replay today's labels into missed past
         # sessions when the watermark falls behind.
         fetch_semantics="snapshot",
-        backfill_source="baostock",
     ),
     # L1 bars
     DatasetSpec(
         "daily_bars",
-        canonical_policy="positive_turnover_quantity_v1",
-        evidence_rule=evidence_rules.BAR_QUANTITY_EVIDENCE,
-        cells_by="symbol",
-        cells_count="volume > 0 OR volume IS NULL",
-        # No stock bar has been seen arriving days late (2026-09..11), but the
-        # old ledger re-checked empty answers; three days spans a weekend.
-        cells_settle_days=3,
-        adjustable=True,
-        universe_filter=True,
-        coverage_traded_only=True,
-        total_return=True,
+        canonical=Canonical(
+            "positive_turnover_quantity_v1", evidence_rule=evidence_rules.BAR_QUANTITY_EVIDENCE
+        ),
+        coverage=Coverage(
+            "session",
+            column="trade_date",
+            counts="volume > 0 OR volume IS NULL",
+            entity="symbol",
+            # No stock bar has been seen arriving days late (2026-09..11), but
+            # the old ledger re-checked empty answers; three days spans a weekend.
+            settle=timedelta(days=3),
+        ),
+        read=ReadRules(
+            adjustable=True,
+            universe_filter=True,
+            coverage_traded_only=True,
+            total_return=True,
+        ),
         # data_version v2: `volume` is 股 for every source. v1 rows are 手 from
         # tdx_protocol and sina, 股 from ths and baostock — see
         # `cnequity.domain.units` and docs/zh/datasets/schema.md.
@@ -1360,35 +1400,41 @@ _SPECS = [
             "volume": "share",
             "amount": "CNY",
         },
-        backfill_symbols_in_window=True,
+        backfill=Backfill(backfill_symbols_in_window=True),
         # v2 records month partitions. Columns and the primary key are unchanged.
         schema_version=2,
         partial_rows=True,
-        primary_source="tdx_protocol",
-        backup_source="eastmoney",
-        # Each of these lands rows under its own label through
-        # `_finish_daily_bars`' recovery chain.
-        supplementary_sources=("exchange", "bse", "sina", "ths", "ths_official", "baostock"),
+        sources=Sources(
+            primary_source="tdx_protocol",
+            backup_source="eastmoney",
+            # Each of these lands rows under its own label through
+            # `_finish_daily_bars`' recovery chain.
+            supplementary_sources=("exchange", "bse", "sina", "ths", "ths_official", "baostock"),
+        ),
         tier="L1",
         partition_col="trade_date",
         # Month files: a one-symbol history read opened 11,149 day files of
         # ~44 KiB each (0.87 s); 432 month files answer it in 0.11 s, and a
         # daily compact merges one session into its month in ~30 ms.
         partition_granularity="month",
-        reconciliation_lookback_days=5,
-        # TDX bills per symbol, not per session — one request returns up to 800
-        # bars — so a short reconciliation window costs about the same as one
-        # session. The tip comes from each exchange's whole-board publication,
-        # which is priced separately and runs on its own cadence. The tail still
-        # catches vendor revisions, weekly rather than daily.
-        shallow_reconciliation_lookback_days=1,
-        reconciliation_lookback_mode="trading_day",
+        reconcile=Reconcile(
+            reconciliation_lookback_days=5,
+            # TDX bills per symbol, not per session — one request returns up to 800
+            # bars — so a short reconciliation window costs about the same as one
+            # session. The tip comes from each exchange's whole-board publication,
+            # which is priced separately and runs on its own cadence. The tail still
+            # catches vendor revisions, weekly rather than daily.
+            shallow_reconciliation_lookback_days=1,
+            reconciliation_lookback_mode="trading_day",
+        ),
         coverage_mode="session_dense",
     ),
     DatasetSpec(
         "index_bars",
-        adjust_refusal=(
-            "adjustment applies to per-share prices only; index_bars levels are not adjustable"
+        read=ReadRules(
+            adjust_refusal=(
+                "adjustment applies to per-share prices only; index_bars levels are not adjustable"
+            )
         ),
         support="core",
         value_rules=ValueRules(non_null=_BAR, bar_kind="market"),
@@ -1398,16 +1444,20 @@ _SPECS = [
             "amount": "source_native",
         },
         partial_rows=True,
-        primary_source="tdx_protocol",
-        backup_source="eastmoney",
-        # THS serves the board indices whose base the other two disagree on;
-        # mixing them inside one series is what a dedicated route avoids.
-        supplementary_sources=("ths",),
+        sources=Sources(
+            primary_source="tdx_protocol",
+            backup_source="eastmoney",
+            # THS serves the board indices whose base the other two disagree on;
+            # mixing them inside one series is what a dedicated route avoids.
+            supplementary_sources=("ths",),
+        ),
         tier="L1",
         partition_col="trade_date",
         partition_granularity="year",
-        reconciliation_lookback_days=5,
-        reconciliation_lookback_mode="trading_day",
+        reconcile=Reconcile(
+            reconciliation_lookback_days=5,
+            reconciliation_lookback_mode="trading_day",
+        ),
         coverage_mode="session_dense",
     ),
     # 1-minute bars. Day partitions: ~240 bars × the configured scope, which is
@@ -1420,7 +1470,7 @@ _SPECS = [
     # that never enabled it must not be judged unhealthy for holding no rows.
     DatasetSpec(
         "minute_bars",
-        adjustable=True,
+        read=ADJUSTABLE,
         enable_switch="minute_bars_1m",
         support="optional",
         value_rules=ValueRules(non_null=_BAR, bar_kind="market"),
@@ -1430,7 +1480,7 @@ _SPECS = [
             "amount": "CNY",
         },
         partial_rows=True,
-        primary_source="tdx_protocol",
+        sources=Sources(primary_source="tdx_protocol"),
         tier="L1",
         partition_col="trade_date",
         partition_granularity="day",
@@ -1441,10 +1491,14 @@ _SPECS = [
         # symbol probed, across both exchanges and every liquidity band, so it
         # is a server retention window rather than a per-symbol artefact.
         history_horizon_days=95,
-        # Tip-paged: chunk by symbol, not by date (see backfill_chunk_symbols).
-        backfill_chunk_symbols=200,
-        reconciliation_lookback_days=2,
-        reconciliation_lookback_mode="trading_day",
+        backfill=Backfill(
+            # Tip-paged: chunk by symbol, not by date (see backfill_chunk_symbols).
+            backfill_chunk_symbols=200,
+        ),
+        reconcile=Reconcile(
+            reconciliation_lookback_days=2,
+            reconciliation_lookback_mode="trading_day",
+        ),
         intraday_frequency="1m",
         row_grain="1m",
     ),
@@ -1462,7 +1516,7 @@ _SPECS = [
     # opt-in derived datasets below (`cne derive minute_bars_15m`).
     DatasetSpec(
         "minute_bars_5m",
-        adjustable=True,
+        read=ADJUSTABLE,
         enable_switch="minute_bars_5m",
         support="optional",
         value_rules=ValueRules(non_null=_BAR, bar_kind="market"),
@@ -1472,7 +1526,7 @@ _SPECS = [
             "amount": "CNY",
         },
         partial_rows=True,
-        primary_source="tdx_protocol",
+        sources=Sources(primary_source="tdx_protocol"),
         tier="L1",
         partition_col="trade_date",
         partition_granularity="day",
@@ -1484,11 +1538,15 @@ _SPECS = [
         # 1,964 bars), which is what says it is a time-based retention policy
         # rather than a bar-count cap.
         history_horizon_days=491,
-        # Same tip-paged contract as 1m; 200 symbols × 48 bars × 491 days ≈
-        # 4.7M rows per sub-run — comparable compact memory to 1m's chunk.
-        backfill_chunk_symbols=200,
-        reconciliation_lookback_days=2,
-        reconciliation_lookback_mode="trading_day",
+        backfill=Backfill(
+            # Same tip-paged contract as 1m; 200 symbols × 48 bars × 491 days ≈
+            # 4.7M rows per sub-run — comparable compact memory to 1m's chunk.
+            backfill_chunk_symbols=200,
+        ),
+        reconcile=Reconcile(
+            reconciliation_lookback_days=2,
+            reconciliation_lookback_mode="trading_day",
+        ),
         intraday_frequency="5m",
         row_grain="5m",
     ),
@@ -1504,7 +1562,7 @@ _SPECS = [
     # on the wrong column. It carries its own step group and its own checks.
     DatasetSpec(
         "trade_ticks",
-        adjustable=True,
+        read=ADJUSTABLE,
         enable_switch="trade_ticks",
         support="optional",
         value_rules=ValueRules(
@@ -1515,7 +1573,7 @@ _SPECS = [
             "volume": "share",
             "direction": "inferred_tick_rule",
         },
-        primary_source="tdx_protocol",
+        sources=Sources(primary_source="tdx_protocol"),
         tier="L1",
         partition_col="trade_date",
         partition_granularity="day",
@@ -1529,11 +1587,13 @@ _SPECS = [
         # year-granular rather than a fixed date, so re-measure each January
         # with scripts/dev/probe_trade_ticks.py.
         history_floor_date=date(2024, 1, 2),
-        # By-date requests, so date chunks are the cheap axis — the exact
-        # opposite of the minute bars above, where the wire always walks from
-        # today's tip and a date slice re-fetches everything newer than it.
-        # 5 days × 200 symbols × ~2,700 rows ≈ 2.7M rows per sub-run.
-        backfill_chunk_days=5,
+        backfill=Backfill(
+            # By-date requests, so date chunks are the cheap axis — the exact
+            # opposite of the minute bars above, where the wire always walks from
+            # today's tip and a date slice re-fetches everything newer than it.
+            # 5 days × 200 symbols × ~2,700 rows ≈ 2.7M rows per sub-run.
+            backfill_chunk_days=5,
+        ),
         append_only=True,
         # Intraday, but not a bar frequency — see DatasetSpec.row_grain for why
         # this is not `intraday_frequency`.
@@ -1552,15 +1612,17 @@ _SPECS = [
             "open_interest": "contract",
         },
         partial_rows=True,
-        primary_source="sina",
-        backup_source="eastmoney",
+        sources=Sources(
+            primary_source="sina",
+            backup_source="eastmoney",
+            backfill_source="sina_kline+sina_global",
+        ),
         tier="L9",
         partition_col="trade_date",
         partition_granularity="year",
         fetch_semantics="by_date",
         # v2 drops the EastMoney K-line backfill (push2his). Columns unchanged.
         schema_version=2,
-        backfill_source="sina_kline+sina_global",
         required=False,
         max_staleness_days=2,
     ),
@@ -1576,9 +1638,11 @@ _SPECS = [
         # Derivatives: prices in each product's quote unit, counts on
         # one side of the trade whatever the exchange published, turnover in 元.
         unit_contract={"multiplier": "quote_unit_to_CNY", "tick_size": "source_native"},
-        primary_source="futures_exchange",
-        # DCE's contracts, while its own endpoints stay behind a challenge.
-        supplementary_sources=("sina",),
+        sources=Sources(
+            primary_source="futures_exchange",
+            # DCE's contracts, while its own endpoints stay behind a challenge.
+            supplementary_sources=("sina",),
+        ),
         tier="L9",
         partition_col=None,
         date_col="list_date",
@@ -1605,7 +1669,7 @@ _SPECS = [
             "multiplier": "quote_unit_to_CNY",
             "tick_size": "source_native",
         },
-        primary_source="futures_exchange",
+        sources=Sources(primary_source="futures_exchange"),
         tier="L9",
         partition_col=None,
         date_col="list_date",
@@ -1632,19 +1696,25 @@ _SPECS = [
             "amount": "CNY",
             "open_interest": "contract_single_sided",
         },
-        backfill_refetch="derivatives",
+        backfill=Backfill(
+            backfill_refetch="derivatives",
+            backfill_chunk_days=365,
+        ),
         partial_rows=True,
-        primary_source="futures_exchange",
-        # DCE, from mid-2018: no turnover, no-trade sessions absent.
-        supplementary_sources=("sina",),
+        sources=Sources(
+            primary_source="futures_exchange",
+            # DCE, from mid-2018: no turnover, no-trade sessions absent.
+            supplementary_sources=("sina",),
+        ),
         tier="L9",
         partition_col="trade_date",
         partition_granularity="month",
         required=False,
         history_floor_date=date(2002, 1, 7),
-        backfill_chunk_days=365,
-        reconciliation_lookback_days=3,
-        reconciliation_lookback_mode="trading_day",
+        reconcile=Reconcile(
+            reconciliation_lookback_days=3,
+            reconciliation_lookback_mode="trading_day",
+        ),
     ),
     DatasetSpec(
         "option_bars",
@@ -1674,27 +1744,34 @@ _SPECS = [
             "implied_vol": "fraction",
             "series_implied_vol": "fraction",
         },
-        backfill_source_overrides=("tushare",),
-        backfill_refetch="derivatives",
+        backfill=Backfill(
+            backfill_source_overrides=("tushare",),
+            backfill_refetch="derivatives",
+            backfill_chunk_days=90,
+        ),
         partial_rows=True,
-        primary_source="futures_exchange",
+        sources=Sources(primary_source="futures_exchange"),
         tier="L9",
         partition_col="trade_date",
         partition_granularity="day",
         required=False,
         history_floor_date=date(2017, 4, 19),
-        backfill_chunk_days=90,
-        reconciliation_lookback_days=3,
-        reconciliation_lookback_mode="trading_day",
+        reconcile=Reconcile(
+            reconciliation_lookback_days=3,
+            reconciliation_lookback_mode="trading_day",
+        ),
     ),
     # L2 corporate events
     DatasetSpec(
         "corporate_actions",
-        canonical_policy="corporate_action_evidence_v1",
-        evidence_rule=evidence_rules.CORPORATE_ACTION_EVIDENCE,
-        carried_evidence=evidence_rules.PAYMENT_EVIDENCE,
-        # A combined 送转 row is judged against the split rows of the same event.
-        merge_group=("symbol", "ex_date"),
+        canonical=Canonical(
+            "corporate_action_evidence_v1",
+            evidence_rule=evidence_rules.CORPORATE_ACTION_EVIDENCE,
+            carried_evidence=evidence_rules.PAYMENT_EVIDENCE,
+            # A combined 送转 row is judged against the split rows of the same event.
+            merge_group=("symbol", "ex_date"),
+            combined_share_sources=("tdx_protocol",),
+        ),
         support="core",
         unit_contract={
             "cash_dividend": "CNY/share",
@@ -1705,87 +1782,107 @@ _SPECS = [
             "allotment_price": "CNY/share",
             "reference_price": "CNY/share",
         },
-        backfill_symbols_in_window=True,
+        backfill=Backfill(backfill_symbols_in_window=True),
         schema_version=2,
-        # Daily: the exchange's adjusted previous close (TDX quotes) names the
-        # session's ex-events and TDX xdxr records them; EastMoney's one
-        # market-wide query is the backup, the same-day peer, and the source
-        # of the 送/转 split TDX lacks. A weekly TDX sweep catches the rest.
-        # Keep this aligned with the failover config because the registry
-        # also controls canonical row precedence in query views.
-        primary_source="tdx_protocol",
-        backup_source="eastmoney",
-        # baostock supplies actions for delisted names the live boards cannot
-        # answer for; the THS dividend page is the explicit BJ repair route.
-        supplementary_sources=("baostock", "ths"),
-        combined_share_sources=("tdx_protocol",),
-        # Issuer payment-date repair can publish CNINFO and exchange notice
-        # evidence, but neither is an automatic failover for daily actions.
-        repair_sources=("cninfo", "exchange"),
+        sources=Sources(
+            # Daily: the exchange's adjusted previous close (TDX quotes) names the
+            # session's ex-events and TDX xdxr records them; EastMoney's one
+            # market-wide query is the backup, the same-day peer, and the source
+            # of the 送/转 split TDX lacks. A weekly TDX sweep catches the rest.
+            # Keep this aligned with the failover config because the registry
+            # also controls canonical row precedence in query views.
+            primary_source="tdx_protocol",
+            backup_source="eastmoney",
+            # baostock supplies actions for delisted names the live boards cannot
+            # answer for; the THS dividend page is the explicit BJ repair route.
+            supplementary_sources=("baostock", "ths"),
+            # Issuer payment-date repair can publish CNINFO and exchange notice
+            # evidence, but neither is an automatic failover for daily actions.
+            repair_sources=("cninfo", "exchange"),
+            backfill_source="tdx_protocol",
+        ),
         tier="L2",
         partition_col="ex_date",
         partition_granularity="year",
-        backfill_source="tdx_protocol",
-        reconciliation_lookback_days=30,
+        reconcile=Reconcile(reconciliation_lookback_days=30),
     ),
     DatasetSpec(
         "announcement_index",
+        canonical=Canonical(
+            "observation_time_evidence_v1", evidence_rule=evidence_rules.OBSERVATION_TIME_EVIDENCE
+        ),
         support="extended",
         # CNINFO files notices all day: today's rows are only part of today.
-        cells_open_day=True,
-        primary_source="cninfo",
+        coverage=Coverage("day", column="announce_date", open_day=True),
+        sources=Sources(primary_source="cninfo"),
         tier="L2",
         partition_col="announce_date",
         pit_quality="strict",
         # Listed companies disclose on Saturdays, and CNINFO indexes those
         # announcements under the calendar date they were published.
         session_scope="calendar",
-        reconciliation_lookback_days=30,
-        shallow_reconciliation_lookback_days=7,
-        # CNINFO's ``hisAnnouncement`` endpoint is page-limited and has been
-        # observed to replay an earlier page once a broad request gets deep
-        # enough.  Keep each historical request below one calendar month so a
-        # source-side pagination defect cannot turn a multi-year backfill into
-        # an unbounded walk.  The adapter still recursively halves a busy
-        # month/day and fails closed when a single day cannot be split.
-        backfill_chunk_days=31,
+        reconcile=Reconcile(
+            reconciliation_lookback_days=30,
+            shallow_reconciliation_lookback_days=7,
+        ),
+        backfill=Backfill(
+            # CNINFO's ``hisAnnouncement`` endpoint is page-limited and has been
+            # observed to replay an earlier page once a broad request gets deep
+            # enough.  Keep each historical request below one calendar month so a
+            # source-side pagination defect cannot turn a multi-year backfill into
+            # an unbounded walk.  The adapter still recursively halves a busy
+            # month/day and fails closed when a single day cannot be split.
+            backfill_chunk_days=31,
+        ),
     ),
     # Current-state timetable (revisions overwrite scheduled_date; not PIT).
     DatasetSpec(
         "earnings_disclosure_schedule",
         support="extended",
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         tier="L2",
         partition_col="report_period",
         partition_granularity="quarter",
         watermark=False,
-        reconciliation_lookback_days=120,
+        reconcile=Reconcile(reconciliation_lookback_days=120),
     ),
     # L3 fundamentals
     DatasetSpec(
         "financial_statement_items",
-        quarter_label_dates=True,
-        canonical_policy="issuer_original_evidence_v1",
-        evidence_rule=evidence_rules.ISSUER_ORIGINAL_EVIDENCE,
+        read=ReadRules(quarter_label_dates=True),
+        canonical=Canonical(
+            "issuer_original_evidence_v2", evidence_rule=evidence_rules.ISSUER_ORIGINAL_EVIDENCE
+        ),
         support="core",
         unit_contract={"item_value": "source_native"},
         # v2: `consolidation`, `vintage_kind`, `evidence` (null on older rows);
         # items are those of domain/financial_items.
         schema_version=2,
-        # `--source eastmoney_f10` runs only the F10 periods (fill what the lake lacks).
-        backfill_source_overrides=("tdx_fin", "eastmoney_f10"),
-        backfill_refetch="scope",
-        backfill_symbols_in_window=True,
-        primary_source="eastmoney",
-        # 通达信's quarterly packages: the daily route when EastMoney fails, and
-        # the source `cne backfill --source tdx_fin` fills missing keys from.
-        backup_source="tdx_fin",
-        # The keyed 同花顺 API is the arbitration peer and fills what the
-        # EastMoney datacenter reports omit.
-        supplementary_sources=("ths_official",),
-        # `cne repair financial-originals` publishes CNINFO's original-filing
-        # figures; never an automatic route.
-        repair_sources=("cninfo",),
+        backfill=Backfill(
+            # `--source eastmoney_f10` runs only the F10 periods (fill what the lake lacks).
+            backfill_source_overrides=("tdx_fin", "eastmoney_f10"),
+            backfill_refetch="scope",
+            backfill_symbols_in_window=True,
+        ),
+        sources=Sources(
+            primary_source="eastmoney",
+            # 通达信's quarterly packages: the daily route when EastMoney fails, and
+            # the source `cne backfill --source tdx_fin` fills missing keys from.
+            backup_source="tdx_fin",
+            # The keyed 同花顺 API is the arbitration peer and fills what the
+            # EastMoney datacenter reports omit.
+            supplementary_sources=("ths_official",),
+            # `cne repair financial-originals` publishes CNINFO's original-filing
+            # figures; never an automatic route.
+            repair_sources=("cninfo",),
+            # Original-date rows rebuilt from a daily capture keep this label.
+            reconstructed_sources=(
+                ("eastmoney", "daily:", "eastmoney_backfill"),
+                # A package's older periods may hold restated values (see
+                # datasets/financial_statement_items/tdx_fin.py); one capture yields both labels.
+                ("tdx_fin", "tdx_fin:", "tdx_fin_backfill"),
+            ),
+        ),
         tier="L3",
         partition_col="report_period",
         partition_granularity="quarter",
@@ -1794,18 +1891,13 @@ _SPECS = [
         # value while borrowing the first-disclosure date from LICO.  It is
         # useful for exploratory reads but cannot be advertised as exact PIT.
         pit_quality="reconstructed",
-        # Original-date rows rebuilt from a daily capture keep this label.
-        reconstructed_sources=(
-            ("eastmoney", "daily:", "eastmoney_backfill"),
-            # A package's older periods may hold restated values (see
-            # datasets/financial_statement_items/tdx_fin.py); one capture yields both labels.
-            ("tdx_fin", "tdx_fin:", "tdx_fin_backfill"),
+        reconcile=Reconcile(
+            # Daily ingestion is keyed by NOTICE_DATE while storage is keyed by
+            # report period.  Re-read the recent disclosure window so late
+            # filings/restatements are captured; the adapter's period backfill
+            # remains the source of truth for older reports.
+            reconciliation_lookback_days=30,
         ),
-        # Daily ingestion is keyed by NOTICE_DATE while storage is keyed by
-        # report period.  Re-read the recent disclosure window so late
-        # filings/restatements are captured; the adapter's period backfill
-        # remains the source of truth for older reports.
-        reconciliation_lookback_days=30,
     ),
     # Shareholder structure — the dimensions the long-format statement table
     # cannot hold. `top_holders` is a ranked repeating group of ten, which no
@@ -1817,6 +1909,9 @@ _SPECS = [
     # would let a July backtest read August's filing.
     DatasetSpec(
         "share_structure",
+        canonical=Canonical(
+            "observation_time_evidence_v1", evidence_rule=evidence_rules.OBSERVATION_TIME_EVIDENCE
+        ),
         # data_version v2: `float_a_shares` is filled.
         data_version="v2",
         support="core",
@@ -1827,16 +1922,20 @@ _SPECS = [
             "float_a_shares": "share",
             "free_float_shares": "share",
         },
-        backfill_refetch="scope",
-        backfill_symbols_in_window=True,
+        backfill=Backfill(
+            backfill_refetch="scope",
+            backfill_symbols_in_window=True,
+        ),
         # v2: `float_a_shares` (流通A股).
         schema_version=2,
-        primary_source="eastmoney",
-        # TDX xdxr share-change events, read by the weekly corporate-actions
-        # sweep: the peer for total and A-share float, and the rows written
-        # when EastMoney has gone stale. They carry no disclosure date, so a
-        # backup row is dated by the sweep that observed it.
-        backup_source="tdx_protocol",
+        sources=Sources(
+            primary_source="eastmoney",
+            # TDX xdxr share-change events, read by the weekly corporate-actions
+            # sweep: the peer for total and A-share float, and the rows written
+            # when EastMoney has gone stale. They carry no disclosure date, so a
+            # backup row is dated by the sweep that observed it.
+            backup_source="tdx_protocol",
+        ),
         tier="L3",
         partition_col="change_date",
         partition_granularity="year",
@@ -1846,10 +1945,13 @@ _SPECS = [
         history_floor_date=date(1990, 1, 1),
         watermark=False,
         pit_quality="reconstructed",
-        reconciliation_lookback_days=30,
+        reconcile=Reconcile(reconciliation_lookback_days=30),
     ),
     DatasetSpec(
         "shareholder_counts",
+        canonical=Canonical(
+            "observation_time_evidence_v1", evidence_rule=evidence_rules.OBSERVATION_TIME_EVIDENCE
+        ),
         support="extended",
         unit_contract={
             "holder_count": "holder",
@@ -1857,8 +1959,8 @@ _SPECS = [
             "avg_holding_value": "CNY",
             "holder_count_change_pct": "percent",
         },
-        backfill_refetch="scope",
-        primary_source="eastmoney",
+        backfill=Backfill(backfill_refetch="scope"),
+        sources=Sources(primary_source="eastmoney"),
         tier="L3",
         partition_col="count_date",
         partition_granularity="year",
@@ -1867,14 +1969,17 @@ _SPECS = [
         history_floor_date=date(1992, 1, 1),
         watermark=False,
         pit_quality="reconstructed",
-        reconciliation_lookback_days=30,
+        reconcile=Reconcile(reconciliation_lookback_days=30),
     ),
     DatasetSpec(
         "top_holders",
+        canonical=Canonical(
+            "observation_time_evidence_v1", evidence_rule=evidence_rules.OBSERVATION_TIME_EVIDENCE
+        ),
         support="extended",
         unit_contract={"holding_shares": "share", "holding_pct": "fraction"},
-        backfill_refetch="scope",
-        primary_source="eastmoney",
+        backfill=Backfill(backfill_refetch="scope"),
+        sources=Sources(primary_source="eastmoney"),
         tier="L3",
         partition_col="record_date",
         partition_granularity="year",
@@ -1889,7 +1994,7 @@ _SPECS = [
         history_floor_date=date(2003, 1, 1),
         watermark=False,
         pit_quality="reconstructed",
-        reconciliation_lookback_days=240,
+        reconcile=Reconcile(reconciliation_lookback_days=240),
     ),
     DatasetSpec(
         "valuation_metrics",
@@ -1910,12 +2015,14 @@ _SPECS = [
         schema_version=2,
         session_rows=True,
         partial_rows=True,
-        primary_source="eastmoney",
+        sources=Sources(
+            primary_source="eastmoney",
+            backfill_source="baostock",
+        ),
         tier="L3",
         partition_col="trade_date",
         partition_granularity="month",
         fetch_semantics="snapshot",
-        backfill_source="baostock",
         # Snapshot values are allowed to settle/retry on the same session.
     ),
     DatasetSpec(
@@ -1928,7 +2035,7 @@ _SPECS = [
             "pe_forecast": "ratio",
             "analyst_count": "analyst",
         },
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         tier="L3",
         partition_col="forecast_date",
         fetch_semantics="snapshot",
@@ -1953,7 +2060,7 @@ _SPECS = [
             "max_price": "CNY/share",
             "min_price": "CNY/share",
         },
-        primary_source="tushare",
+        sources=Sources(primary_source="tushare"),
         tier="L3",
         partition_col="report_date",
         partition_granularity="month",
@@ -1973,13 +2080,15 @@ _SPECS = [
             "medium_net_inflow": "CNY",
             "small_net_inflow": "CNY",
         },
-        backfill_refetch="scope",
+        backfill=Backfill(backfill_refetch="scope"),
         partial_rows=True,
-        primary_source="eastmoney",
-        # Tushare moneyflow_dc republishes EastMoney's own measure for every
-        # session since 2023-09-11; it only fills keys the lake does not have.
-        keyed_backfill_source="tushare",
-        keyed_backfill_floor=date(2023, 9, 11),
+        sources=Sources(
+            primary_source="eastmoney",
+            # Tushare moneyflow_dc republishes EastMoney's own measure for every
+            # session since 2023-09-11; it only fills keys the lake does not have.
+            keyed_backfill_source="tushare",
+            keyed_backfill_floor=date(2023, 9, 11),
+        ),
         tier="L4",
         partition_col="trade_date",
         fetch_semantics="snapshot",
@@ -1993,8 +2102,10 @@ _SPECS = [
             "short_balance": "CNY",
             "short_sell_volume": "share",
         },
-        backfill_source_overrides=("exchange", "eastmoney"),
-        backfill_parallel_dates=True,
+        backfill=Backfill(
+            backfill_source_overrides=("exchange", "eastmoney"),
+            backfill_parallel_dates=True,
+        ),
         # Margin trading opened on 2010-03-31; no source has a day before it.
         history_floor_date=date(2010, 3, 31),
         # v2 records month partitions. v3 sets the history floor above.
@@ -2002,12 +2113,14 @@ _SPECS = [
         schema_version=3,
         session_rows=True,
         partial_rows=True,
-        primary_source="exchange",
-        # `[margin_trading].source` picks between the two at runtime: the
-        # exchange path is the better data, EastMoney the reachable one from a
-        # non-mainland egress. Both are declared because either can own these
-        # rows depending on that choice.
-        supplementary_sources=("eastmoney",),
+        sources=Sources(
+            primary_source="exchange",
+            # `[margin_trading].source` picks between the two at runtime: the
+            # exchange path is the better data, EastMoney the reachable one from a
+            # non-mainland egress. Both are declared because either can own these
+            # rows depending on that choice.
+            supplementary_sources=("eastmoney",),
+        ),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2018,24 +2131,24 @@ _SPECS = [
     DatasetSpec(
         "northbound_holdings",
         # Daily until 2024-08-16; the exchanges have published quarter-end holdings since.
-        cells="quarter",
+        coverage=Coverage("quarter", column="trade_date"),
         support="best_effort",
         unit_contract={
             "holding_shares": "share",
             "holding_mv": "CNY",
             "holding_ratio": "fraction",
         },
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         tier="L4",
         partition_col="trade_date",
         max_staleness_days=100,
-        reconciliation_lookback_days=5,
+        reconcile=Reconcile(reconciliation_lookback_days=5),
     ),
     DatasetSpec(
         "northbound_flows",
         support="best_effort",
         unit_contract={"net_buy": "CNY", "buy_amount": "CNY", "sell_amount": "CNY"},
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="year",
@@ -2048,18 +2161,20 @@ _SPECS = [
         # are dropped rather than zero-filled. The lake holds everything that
         # exists, so this is not staleness and no backfill can change it.
         source_retired_date=date(2024, 8, 16),
-        reconciliation_lookback_days=3,
+        reconcile=Reconcile(reconciliation_lookback_days=3),
     ),
     DatasetSpec(
         "dragon_tiger",
         support="extended",
-        primary_source="eastmoney",
-        # Availability, not equivalence. Both exchanges publish their own
-        # 龙虎榜 and reach today's session, so a EastMoney outage costs the
-        # Beijing names rather than the whole day. Measured 2026-09-16: SZSE 35
-        # and SSE 25 records against the lake's SH 29 / SZ 37 / BJ 7.
-        backup_source="exchange",
-        backup_gaps=("BJ", "SH STAR board", "SH before 2017-01-01"),
+        sources=Sources(
+            primary_source="eastmoney",
+            # Availability, not equivalence. Both exchanges publish their own
+            # 龙虎榜 and reach today's session, so a EastMoney outage costs the
+            # Beijing names rather than the whole day. Measured 2026-09-16: SZSE 35
+            # and SSE 25 records against the lake's SH 29 / SZ 37 / BJ 7.
+            backup_source="exchange",
+            backup_gaps=("BJ", "SH STAR board", "SH before 2017-01-01"),
+        ),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2077,13 +2192,15 @@ _SPECS = [
         },
         # v2: the declared volume/amount units now say 万股/万元, as stored.
         schema_version=2,
-        primary_source="eastmoney",
-        # SSE `COMMON_SSE_XXPL_JYXXPL_DZJYXX_L_1` and SZSE `CATALOGID=1265`,
-        # both per-transaction and both current. Verified against 2026-09-15:
-        # every A-share EastMoney carried for SH/SZ was present, and the four
-        # it had beyond them were Beijing, which neither exchange publishes.
-        backup_source="exchange",
-        backup_gaps=("BJ",),
+        sources=Sources(
+            primary_source="eastmoney",
+            # SSE `COMMON_SSE_XXPL_JYXXPL_DZJYXX_L_1` and SZSE `CATALOGID=1265`,
+            # both per-transaction and both current. Verified against 2026-09-15:
+            # every A-share EastMoney carried for SH/SZ was present, and the four
+            # it had beyond them were Beijing, which neither exchange publishes.
+            backup_source="exchange",
+            backup_gaps=("BJ",),
+        ),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2096,7 +2213,7 @@ _SPECS = [
             "holding_ratio": "percent",
             "holding_mv": "CNY",
         },
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         schema_version=2,
         tier="L4",
         partition_col="report_period",
@@ -2107,75 +2224,83 @@ _SPECS = [
     DatasetSpec(
         "sector_members",
         support="best_effort",
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         tier="L5",
         partition_col="as_of_date",
         fetch_semantics="snapshot",
     ),
     DatasetSpec(
         "index_constituents",
-        as_of_rows=index_members_as_of,
-        canonical_policy="dated_index_weight_evidence_v1",
-        evidence_rule=evidence_rules.INDEX_WEIGHT_EVIDENCE,
-        # An official book replaces, rather than merges with, a vendor's on the
-        # same index-date.
-        merge_group=("index_symbol", "as_of_date"),
-        authoritative_sources=evidence_rules.OFFICIAL_INDEX_SOURCES,
-        cells="latest",
+        read=ReadRules(as_of_rows=index_members_as_of, as_of_sql=INDEX_MEMBERS_AS_OF_SQL),
+        canonical=Canonical(
+            "dated_index_weight_evidence_v1",
+            evidence_rule=evidence_rules.INDEX_WEIGHT_EVIDENCE,
+            # An official book replaces, rather than merges with, a vendor's on
+            # the same index-date.
+            merge_group=("index_symbol", "as_of_date"),
+            authoritative_sources=evidence_rules.OFFICIAL_INDEX_SOURCES,
+        ),
+        coverage=LATEST_ONLY,
         support="core",
         value_rules=ValueRules(
             zero_is_missing=("weight",), zero_is_missing_sources=("eastmoney", "cni")
         ),
         unit_contract={"weight": "fraction"},
-        # The publishers' own books: CSI files (labelled `exchange`) daily, and
-        # CNI (`cni` membership, `cni_weights` books) for the Shenzhen indices.
-        # EastMoney fills an index only when its publisher cannot be read.
-        primary_source="exchange",
-        backup_source="eastmoney",
-        supplementary_sources=("cni_weights",),
+        sources=Sources(
+            # The publishers' own books: CSI files (labelled `exchange`) daily, and
+            # CNI (`cni` membership, `cni_weights` books) for the Shenzhen indices.
+            # EastMoney fills an index only when its publisher cannot be read.
+            primary_source="exchange",
+            backup_source="eastmoney",
+            supplementary_sources=("cni_weights",),
+            # CNI adjustment history reconstructs 399001/399006 from ~2021-12;
+            # CSI publishes only the current book, so CSI history is the retained
+            # daily snapshots.
+            backfill_source="cni",
+            # `cne repair index-snapshots` replays dated exchange index books.
+            repair_sources=("exchange",),
+        ),
         tier="L5",
         partition_col="as_of_date",
         partition_granularity="month",
         fetch_semantics="snapshot",
-        # CNI adjustment history reconstructs 399001/399006 from ~2021-12;
-        # CSI publishes only the current book, so CSI history is the retained
-        # daily snapshots.
-        backfill_source="cni",
-        # `cne repair index-snapshots` replays dated exchange index books.
-        repair_sources=("exchange",),
     ),
     DatasetSpec(
         "industry_members",
-        cells="latest",
+        coverage=LATEST_ONLY,
         # data_version v2: industry_code is the level-3 leaf and the level columns are filled.
         data_version="v2",
         support="extended",
         # v2: level columns; industry_code is the level-3 leaf.
         schema_version=2,
-        primary_source="eastmoney",
+        sources=Sources(
+            primary_source="eastmoney",
+            # Shenwan StockClassifyUse intervals → monthly as_of from 2020.
+            backfill_source="sw",
+        ),
         tier="L5",
         partition_col="as_of_date",
         fetch_semantics="snapshot",
-        # Shenwan StockClassifyUse intervals → monthly as_of from 2020.
-        backfill_source="sw",
     ),
     # L6 macro
     DatasetSpec(
         "macro_indicators",
         support="extended",
         unit_contract={"value": "source_native"},
-        primary_source="eastmoney",
-        backup_source="pboc",
+        sources=Sources(
+            primary_source="eastmoney",
+            backup_source="pboc",
+        ),
         tier="L6",
         partition_col="obs_date",
         partition_granularity="year",
     ),
     DatasetSpec(
         "market_breadth",
-        derived_from=("daily_bars", "trading_status"),
-        coverage_end_contiguous=True,
+        coverage=Coverage("session", column="trade_date", inputs=("daily_bars", "trading_status")),
+        read=ReadRules(coverage_end_contiguous=True),
         support="extended",
-        primary_source="derived",
+        sources=Sources(primary_source="derived"),
         tier="L6",
         partition_col="trade_date",
         partition_granularity="year",
@@ -2187,11 +2312,17 @@ _SPECS = [
     # L7 sentiment / rotation
     DatasetSpec(
         "sentiment_scores",
-        derived_from=("daily_bars", "announcement_index", "hot_rank", "news_headlines"),
+        coverage=Coverage(
+            "session",
+            column="trade_date",
+            inputs=("daily_bars", "announcement_index", "hot_rank", "news_headlines"),
+        ),
         support="best_effort",
         unit_contract={"sentiment_score": "normalized[-1,1]", "headline_count": "headline"},
-        primary_source="derived",
-        backup_source="eastmoney",
+        sources=Sources(
+            primary_source="derived",
+            backup_source="eastmoney",
+        ),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2199,7 +2330,7 @@ _SPECS = [
     DatasetSpec(
         "hot_rank",
         support="best_effort",
-        primary_source="eastmoney",
+        sources=Sources(primary_source="eastmoney"),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2214,20 +2345,22 @@ _SPECS = [
             "volume": "source_native",
             "amount": "source_native",
         },
-        backfill_refetch="checkpoint",
+        backfill=Backfill(backfill_refetch="checkpoint"),
         partial_rows=True,
-        primary_source="ths",
+        sources=Sources(
+            primary_source="ths",
+            # 同花顺 per-year board-kline files (datasets/sector_bars/ths.sweep_board_bars),
+            # not EastMoney: the source was migrated to a single 同花顺 base to end the
+            # mixed-source basis breaks, and this label had not followed.
+            backfill_source="ths",
+            # `cne ths-official resource-sectors` writes the licensed board series
+            # by hand; nothing schedules it.
+            repair_sources=("ths_official",),
+        ),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
         fetch_semantics="snapshot",
-        # 同花顺 per-year board-kline files (datasets/sector_bars/ths.sweep_board_bars),
-        # not EastMoney: the source was migrated to a single 同花顺 base to end the
-        # mixed-source basis breaks, and this label had not followed.
-        backfill_source="ths",
-        # `cne ths-official resource-sectors` writes the licensed board series
-        # by hand; nothing schedules it.
-        repair_sources=("ths_official",),
     ),
     DatasetSpec(
         "sector_fund_flow",
@@ -2238,11 +2371,13 @@ _SPECS = [
             "turnover_pct": "percent",
         },
         partial_rows=True,
-        primary_source="eastmoney",
-        # Tushare moneyflow_ind_dc serves EastMoney's boards by date from
-        # 2023-09-12, and the session itself while push2 is paused.
-        keyed_backfill_source="tushare",
-        keyed_backfill_floor=date(2023, 9, 12),
+        sources=Sources(
+            primary_source="eastmoney",
+            # Tushare moneyflow_ind_dc serves EastMoney's boards by date from
+            # 2023-09-12, and the session itself while push2 is paused.
+            keyed_backfill_source="tushare",
+            keyed_backfill_floor=date(2023, 9, 12),
+        ),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2264,7 +2399,7 @@ _SPECS = [
             "turnover_pct": "percent",
         },
         partial_rows=True,
-        primary_source="ths",
+        sources=Sources(primary_source="ths"),
         tier="L4",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2285,7 +2420,7 @@ _SPECS = [
             "company_count": "count",
         },
         partial_rows=True,
-        primary_source="ths",
+        sources=Sources(primary_source="ths"),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2297,7 +2432,15 @@ _SPECS = [
     DatasetSpec(
         "news_headlines",
         support="best_effort",
-        primary_source="eastmoney",
+        sources=Sources(
+            # EastMoney's list has refused this market since 2026-11 (rows up to
+            # 2026-11-04 keep source=eastmoney); 同花顺 pages back ~25 days.
+            primary_source="sina",
+            backfill_source="ths",
+        ),
+        schema_version=2,
+        # 同花顺 replays only ~25 days: anything older exists only as captured.
+        pit_quality="snapshot_only",
         tier="L7",
         partition_col="publish_date",
         partition_granularity="month",
@@ -2307,9 +2450,9 @@ _SPECS = [
     ),
     DatasetSpec(
         "flash_news_wire",
-        read_also=FLASH_FROM_NEWS,
+        read=ReadRules(read_also=FLASH_FROM_NEWS),
         support="best_effort",
-        primary_source="eastmoney",
+        sources=Sources(primary_source="sina"),
         tier="L7",
         partition_col="publish_date",
         partition_granularity="month",
@@ -2330,10 +2473,12 @@ _SPECS = [
         # pit_quality not_applicable. indicator_code and withdrawn, added in
         # the same version, are nullable.
         schema_version=2,
-        primary_source="jin10",
-        # The same per-day endpoint answers past days back to 2008, so
-        # `cne backfill economic_calendar` walks it month by month.
-        backfill_source="jin10",
+        sources=Sources(
+            primary_source="jin10",
+            # The same per-day endpoint answers past days back to 2008, so
+            # `cne backfill economic_calendar` walks it month by month.
+            backfill_source="jin10",
+        ),
         tier="L7",
         partition_col="event_date",
         partition_granularity="year",
@@ -2353,7 +2498,7 @@ _SPECS = [
     DatasetSpec(
         "economic_events",
         support="best_effort",
-        primary_source="jin10",
+        sources=Sources(primary_source="jin10"),
         tier="L7",
         partition_col="event_date",
         partition_granularity="year",
@@ -2365,7 +2510,7 @@ _SPECS = [
     DatasetSpec(
         "market_holidays",
         support="best_effort",
-        primary_source="jin10",
+        sources=Sources(primary_source="jin10"),
         tier="L7",
         partition_col="holiday_date",
         partition_granularity="year",
@@ -2379,7 +2524,10 @@ _SPECS = [
         "share_unlock_schedule",
         support="extended",
         unit_contract={"unlock_shares": "share", "unlock_ratio": "fraction"},
-        primary_source="eastmoney",
+        sources=Sources(
+            primary_source="eastmoney",
+            backfill_source="eastmoney",
+        ),
         # No backup, and the exchanges are not one. SZSE's `CATALOGID=1902`
         # looked like cover until it was asked for a future month: 28 rows for
         # 2026-08, 3 for the rest of September, 0 for November. It registers
@@ -2395,45 +2543,52 @@ _SPECS = [
         # the watermark into the future (the lake once reached 2027-02-04).
         fetch_semantics="snapshot",
         watermark=False,
-        backfill_source="eastmoney",
     ),
     DatasetSpec(
         "regulatory_events",
         support="extended",
         # CNINFO files notices all day: today's rows are only part of today.
-        cells_open_day=True,
-        primary_source="cninfo",
+        coverage=Coverage("day", column="event_date", open_day=True),
+        sources=Sources(primary_source="cninfo"),
         tier="L8",
         partition_col="event_date",
         partition_granularity="year",
         # Derived from announcement_index, so it inherits its calendar axis.
         session_scope="calendar",
-        reconciliation_lookback_days=30,
-        # Derived from announcement_index rather than fetched (see
-        # ``derive/regulatory_events``), so the lookback re-reads the same tail
-        # its source does and the chunk size only bounds how much one compact
-        # has to hold.
-        backfill_chunk_days=31,
+        reconcile=Reconcile(reconciliation_lookback_days=30),
+        backfill=Backfill(
+            # Derived from announcement_index rather than fetched (see
+            # ``derive/regulatory_events``), so the lookback re-reads the same tail
+            # its source does and the chunk size only bounds how much one compact
+            # has to hold.
+            backfill_chunk_days=31,
+        ),
     ),
     # derived — ``layer`` is where the parquet lives, ``tier`` what the data is
     # for, so these carry the tier of the question they answer, not "derived".
     DatasetSpec(
         "adj_factors",
-        derived_from=("daily_bars", "corporate_actions", "instruments", "share_structure"),
+        coverage=Coverage(
+            "session",
+            column="trade_date",
+            inputs=("daily_bars", "corporate_actions", "instruments", "share_structure"),
+        ),
         support="core",
         # v2 records month partitions. Columns and the primary key are unchanged.
         schema_version=2,
-        primary_source="sina",
-        # Sina bans by account, not by endpoint, so the one vendor behind every
-        # return in this lake could be taken out by an unrelated sweep. Baostock
-        # publishes raw and back-adjusted closes whose ratio is this factor —
-        # measured against Sina on 600519.SH across its 2026-06-26 ex-date, the
-        # implied step agreed to 3e-6, which is the rounding in Baostock's
-        # two-decimal adjusted closes.
-        backup_source="baostock",
-        # BJ stocks and LOF/ETF share actions have no vendor factor; the daily
-        # derivation computes them from corporate actions.
-        supplementary_sources=("derived",),
+        sources=Sources(
+            primary_source="sina",
+            # Sina bans by account, not by endpoint, so the one vendor behind every
+            # return in this lake could be taken out by an unrelated sweep. Baostock
+            # publishes raw and back-adjusted closes whose ratio is this factor —
+            # measured against Sina on 600519.SH across its 2026-06-26 ex-date, the
+            # implied step agreed to 3e-6, which is the rounding in Baostock's
+            # two-decimal adjusted closes.
+            backup_source="baostock",
+            # BJ stocks and LOF/ETF share actions have no vendor factor; the daily
+            # derivation computes them from corporate actions.
+            supplementary_sources=("derived",),
+        ),
         # The reviewed source overrides and event proofs describe the dataset,
         # not one derive run.
         carried_receipt_metadata=("factor_source_overrides", "factor_event_proofs"),
@@ -2456,11 +2611,13 @@ _SPECS = [
     # membership table that produces it rather than beside the bars.
     DatasetSpec(
         "industry_index",
-        derived_from=("daily_bars", "industry_members"),
-        coverage_end_contiguous=True,
+        coverage=Coverage(
+            "session", column="trade_date", inputs=("daily_bars", "industry_members")
+        ),
+        read=ReadRules(coverage_end_contiguous=True),
         support="extended",
         unit_contract={"ret": "fraction", "amount": "source_native"},
-        primary_source="derived",
+        sources=Sources(primary_source="derived"),
         tier="L5",
         layer="derived",
         partition_col="trade_date",
@@ -2474,7 +2631,9 @@ _SPECS = [
     # futures_bars, so it has no incremental watermark of its own.
     DatasetSpec(
         "futures_continuous",
-        derived_from=("futures_bars", "futures_contracts"),
+        coverage=Coverage(
+            "session", column="trade_date", inputs=("futures_bars", "futures_contracts")
+        ),
         enable_switch="futures",
         support="optional",
         # Rolled from futures_bars and stored at raw contract prices (the
@@ -2488,7 +2647,7 @@ _SPECS = [
             "adj_diff": "source_native",
             "roll_yield": "fraction_per_year",
         },
-        primary_source="derived",
+        sources=Sources(primary_source="derived"),
         tier="L9",
         layer="derived",
         partition_col="trade_date",
@@ -2500,7 +2659,11 @@ _SPECS = [
     # exchange, beside the exchanges' own delta/IV in option_bars.
     DatasetSpec(
         "option_greeks",
-        derived_from=("option_bars", "futures_bars", "option_contracts", "macro_indicators"),
+        coverage=Coverage(
+            "session",
+            column="trade_date",
+            inputs=("option_bars", "futures_bars", "option_contracts", "macro_indicators"),
+        ),
         enable_switch="futures_options",
         support="optional",
         unit_contract={
@@ -2514,7 +2677,7 @@ _SPECS = [
             "theta": "price_per_year",
             "rho": "price_per_unit_rate",
         },
-        primary_source="derived",
+        sources=Sources(primary_source="derived"),
         tier="L9",
         layer="derived",
         partition_col="trade_date",
@@ -2530,7 +2693,7 @@ _SPECS = [
     *(
         DatasetSpec(
             name,
-            adjustable=True,
+            read=ADJUSTABLE,
             support="optional",
             value_rules=ValueRules(non_null=_BAR, bar_kind="market"),
             unit_contract={
@@ -2538,7 +2701,7 @@ _SPECS = [
                 "volume": "share",
                 "amount": "CNY",
             },
-            primary_source="derived",
+            sources=Sources(primary_source="derived"),
             tier="L1",
             layer="derived",
             partition_col="trade_date",
@@ -2548,7 +2711,7 @@ _SPECS = [
             row_grain=frequency,
             # Resampled from 5m; 1m only refines the days it reaches (95 sessions),
             # so it does not bound which days are owed.
-            derived_from=("minute_bars_5m",),
+            coverage=Coverage("session", column="trade_date", inputs=("minute_bars_5m",)),
         )
         for name, frequency in RESAMPLED_MINUTE_DATASETS.items()
     ),
@@ -2563,15 +2726,35 @@ _SPECS = [
             "worst_final_return": "fraction",
             "final_window_return": "fraction",
         },
-        primary_source="derived",
-        # Recovered delisted names carry Sina's label: the derivation reads
-        # bars that only Sina could serve for those codes.
-        supplementary_sources=("sina",),
+        sources=Sources(
+            primary_source="derived",
+            # Recovered delisted names carry Sina's label: the derivation reads
+            # bars that only Sina could serve for those codes.
+            supplementary_sources=("sina",),
+        ),
         tier="L1",
         layer="derived",
         partition_col=None,
         date_col="last_trade_date",
         watermark=False,
+    ),
+    # The delisting catalogue and the vendor identity observation the strict
+    # profiles' survivorship gate reads (DELISTING_EVIDENCE_SCHEMA). Written
+    # whole by the delisting step; a few thousand rows.
+    DatasetSpec(
+        "delisting_evidence",
+        support="core",
+        sources=Sources(
+            primary_source="derived",
+            # Rows keep the label of what observed them: the Sina catalogue
+            # probe, Baostock's stock_basic identity observation.
+            supplementary_sources=("sina", "baostock"),
+        ),
+        tier="L1",
+        layer="derived",
+        partition_col=None,
+        watermark=False,
+        required=False,
     ),
 ]
 if _unsupported := [
@@ -2582,7 +2765,11 @@ if _unsupported := [
 DATASETS: dict[str, DatasetSpec] = {spec.name: spec for spec in _SPECS}
 
 #: DuckDB views that are no one dataset's (``query.views``).
-EXTRA_VIEWS: tuple[ExtraView, ...] = (CENTRAL_BANK_RATES_VIEW,)
+EXTRA_VIEWS: tuple[ExtraView, ...] = (
+    CENTRAL_BANK_RATES_VIEW,
+    INDUSTRY_TAXONOMY_VIEW,
+    INDUSTRY_CROSSWALK_VIEW,
+)
 
 
 def get_dataset(name: str) -> DatasetSpec:
@@ -2710,10 +2897,10 @@ def history_mode_for(spec: DatasetSpec, config=None) -> HistoryMode:
     """
     if spec.fetch_semantics == "by_date":
         return "by_date"
-    if spec.backfill_source:
+    if spec.sources.backfill_source:
         return "snapshot_with_backfill"
-    if spec.keyed_backfill_source and config is not None:
-        if keyed_source_ready(spec.keyed_backfill_source, config):
+    if spec.sources.keyed_backfill_source and config is not None:
+        if keyed_source_ready(spec.sources.keyed_backfill_source, config):
             return "snapshot_with_backfill"
     return "snapshot_only"
 
@@ -2800,7 +2987,7 @@ def tushare_backfill_dataset(dataset: str) -> bool:
     none is owed freshness unless a config's own schedule lists its step.
     """
     spec = DATASETS.get(dataset)
-    return spec is not None and spec.primary_source == "tushare"
+    return spec is not None and spec.sources.primary_source == "tushare"
 
 
 def daily_freshness_owed(config, dataset: str) -> bool:

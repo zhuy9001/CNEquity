@@ -31,6 +31,29 @@ import duckdb
 from equitylake_core.extensions import ensure_extensions
 from equitylake_core.lock import LAKE_LOCK_TIMEOUT, lake_lock, lake_operation, snapshot_lock
 
+__all__ = [
+    "ALIAS",
+    "backup_sqlite",
+    "Catalog",
+    "CATALOG_FILE",
+    "catalog_needs_initialization",
+    "CatalogError",
+    "copy_catalog",
+    "DATA_DIR",
+    "DataFile",
+    "FILENAME",
+    "files_literal",
+    "ImportResult",
+    "KNOWN_METADATA_FORMATS",
+    "lake_data_root",
+    "METADATA",
+    "pinned_snapshots",
+    "quote_identifier",
+    "quote_literal",
+    "REVISIONS_TABLE",
+    "TransactionOutcome",
+]
+
 CATALOG_FILE = "catalog.sqlite"
 REVISIONS_TABLE = "_revisions"
 DATA_DIR = "data"
@@ -541,11 +564,18 @@ class Catalog:
             "allow_missing => true)"
         )
 
-    def column_types(self, table: str) -> dict[str, str]:
-        return {
-            row[0]: row[1]
-            for row in self.con.execute(f"DESCRIBE {ALIAS}.{quote_identifier(table)}").fetchall()
-        }
+    def canonical_type(self, kind: str) -> str:
+        """The name the catalog reports for SQL type *kind* (``TIMESTAMPTZ`` is
+        ``TIMESTAMP WITH TIME ZONE``), as :meth:`column_types` spells it."""
+        row = self.con.execute(f"SELECT typeof(CAST(NULL AS {kind}))").fetchone()
+        assert row is not None
+        return str(row[0])
+
+    def column_types(self, table: str, snapshot: int | None = None) -> dict[str, str]:
+        """*table*'s columns and their types, at the latest snapshot or at *snapshot*."""
+        at = "" if snapshot is None else f" AT (VERSION => {int(snapshot)})"
+        query = f"DESCRIBE SELECT * FROM {ALIAS}.{quote_identifier(table)}{at}"
+        return {row[0]: row[1] for row in self.con.execute(query).fetchall()}
 
     def file_types(self, paths: Sequence[str | Path]) -> dict[str, str]:
         """The column types a table made from the Parquet files *paths* has, read by name."""

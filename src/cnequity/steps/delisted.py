@@ -43,25 +43,16 @@ from cnequity.quality.delisted_coverage import (
     _bar_spans as _bar_spans,
 )
 from cnequity.quality.delisted_coverage import (
-    _identity_evidence_path as _identity_evidence_path,
-)
-from cnequity.quality.delisted_coverage import (
     _in_historical_universe as _in_historical_universe,
 )
 from cnequity.quality.delisted_coverage import (
     _known_listing_dates as _known_listing_dates,
 )
 from cnequity.quality.delisted_coverage import (
-    _read_catalog as _read_catalog,
-)
-from cnequity.quality.delisted_coverage import (
     _reference_date as _reference_date,
 )
 from cnequity.quality.delisted_coverage import (
     _verified_suspended_windows as _verified_suspended_windows,
-)
-from cnequity.quality.delisted_coverage import (
-    catalog_path as catalog_path,
 )
 from cnequity.quality.delisted_coverage import (
     classify_catalog as classify_catalog,
@@ -89,6 +80,21 @@ from cnequity.steps.common import (
     is_trading_day,
     load_curated_instruments,
     load_symbols,
+)
+from cnequity.storage.delisting_evidence import (
+    _evidence_frame as _evidence_frame,
+)
+from cnequity.storage.delisting_evidence import (
+    _identity_evidence_path as _identity_evidence_path,
+)
+from cnequity.storage.delisting_evidence import (
+    catalog_path as catalog_path,
+)
+from cnequity.storage.delisting_evidence import (
+    publish_delisting_evidence as publish_delisting_evidence,
+)
+from cnequity.storage.delisting_evidence import (
+    read_catalog as _read_catalog,
 )
 from cnequity.storage.read_context import ReadContext
 from equitylake_core.files import replace_with_retry
@@ -286,6 +292,7 @@ def discover_delisted(
                 )
 
     _write_catalog(config, catalog)
+    publish_delisting_evidence(config)
     result.remaining = len(pending_codes(config))
     logger.info(
         "delisted discovery: probed=%d delisted=%d never_issued=%d failed=%d remaining=%d",
@@ -397,6 +404,7 @@ def write_delisted_identity_evidence(config: Config, delisted: pl.DataFrame) -> 
         if not history.exists():
             history.write_bytes(previous)
     _write_json_atomic(path, payload)
+    publish_delisting_evidence(config)
     return path
 
 
@@ -662,12 +670,19 @@ def _delisted_history_starts(config: Config, symbols: set[str], start: date) -> 
     """A closed-day window or later IPO owes bars from its first session."""
     from datetime import timedelta
 
+    from cnequity.domain.market_time import shanghai_today
     from cnequity.steps.common import list_trading_dates
 
     listings = _known_listing_dates(config)
     starts = {symbol: max(start, listings.get(symbol, start)) for symbol in symbols}
+    today = shanghai_today()
     for floor in set(starts.values()):
-        sessions = list_trading_dates(config, floor, floor + timedelta(days=31))
+        # No bar is owed after today, and asking past it ran off the holiday
+        # table every December of its last year (#75's twin).
+        horizon = min(floor + timedelta(days=31), today)
+        if horizon < floor:
+            continue
+        sessions = list_trading_dates(config, floor, horizon)
         if sessions:
             first = min(sessions)
             starts = {
@@ -946,7 +961,7 @@ def delisted_catalog_reconciliation_report(config: Config, *, sample: int = 15, 
 def reconcile_delisted_catalog(config: Config, *, sample: int = 15, probe=None) -> dict:
     """Apply only high-confidence terminal corrections with backup and receipt."""
     from cnequity.orchestrator.manifest import Manifest
-    from cnequity.orchestrator.run_lock import run_lock
+    from equitylake_core.runs import run_lock
 
     with run_lock(config.meta_root, "delisted_catalog_reconciliation"):
         running = [
@@ -984,6 +999,7 @@ def reconcile_delisted_catalog(config: Config, *, sample: int = 15, probe=None) 
             payload["delisted"][correction["symbol"]] = correction["proposed_last_traded"]
         payload["last_reconciled_at"] = now.isoformat()
         _write_catalog(config, payload)
+        publish_delisting_evidence(config)
         after_sha256 = _file_sha256(source)
 
         receipt = {
@@ -1232,6 +1248,7 @@ def backfill_delisted_bars(
     # A pre-window terminal probe is terminal evidence too: retrying it on
     # every run defeats the scoped checkpoint and wastes a provider request.
     todo = sorted(dedicated - set(recovered_spans) - expected_no_data)
+    catalog_changed = False
     if not targets:
         checkpoint["status"] = "complete"
         checkpoint["completion_run_id"] = run_id
@@ -1348,6 +1365,7 @@ def backfill_delisted_bars(
                 catalog = _read_catalog(config)
                 catalog["delisted"][symbol] = terminal.isoformat()
                 _write_catalog(config, catalog)
+                catalog_changed = True
                 expected_no_data.add(symbol)
                 unresolved.discard(symbol)
                 checkpoint["expected_no_data_symbols"] = sorted(expected_no_data)
@@ -1453,6 +1471,8 @@ def backfill_delisted_bars(
                 ),
             }
         ]
+    if catalog_changed:
+        publish_delisting_evidence(config)
     return result
 
 
@@ -1526,7 +1546,7 @@ def write_delisting_events(config: Config, run_id: str, events: list[dict]) -> i
     run did not classify keep theirs. Returns the rows the dataset holds.
     """
     from cnequity.domain.canonical import dedupe_by_primary_key
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
     from cnequity.domain.schemas import DELISTING_EVENTS_SCHEMA, with_provenance
     from cnequity.storage.lake_write import DatasetPublish, LakeWrite
 
@@ -1556,7 +1576,7 @@ def write_delisting_events(config: Config, run_id: str, events: list[dict]) -> i
         write.publish(
             {
                 "delisting_events": DatasetPublish(
-                    int(contract["schema_version"]), contract_fingerprint(contract)
+                    int(contract["schema_version"]), data_contract_fingerprint("delisting_events")
                 )
             },
             message=f"delisting_events from run {run_id}",

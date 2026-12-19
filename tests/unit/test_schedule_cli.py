@@ -19,7 +19,7 @@ from cnequity.config import load_config
 from cnequity.orchestrator.run_window import mark_done, pending_session
 from cnequity.serve.ops.records import atomic_write
 from cnequity.serve.ops.scheduler import settings, state_dir
-from cnequity.storage.meta_backup import backup_meta, rotate
+from cnequity.storage.meta_backup import backup_meta, backup_raw, rotate
 
 
 def _meta(tmp_path):
@@ -90,7 +90,6 @@ def test_backup_includes_migrated_records_without_scheduler_runtime_files(tmp_pa
         "scheduler/web/events_schedules_last.json",
     }
     runtime = {
-        "source_cache/delisted_catalog.json",
         "scheduler/web/tick.lock",
         "scheduler/web/timer.out.log",
     }
@@ -104,6 +103,72 @@ def test_backup_includes_migrated_records_without_scheduler_runtime_files(tmp_pa
         names = set(tar.getnames())
     assert records <= names
     assert runtime.isdisjoint(names)
+
+
+def _raw_day(meta, dataset, day, *files):
+    folder = meta / "raw" / dataset / "source=s" / f"captured_date={day}"
+    folder.mkdir(parents=True)
+    for name in files:
+        (folder / name).write_bytes(name.encode())
+    return folder
+
+
+def test_raw_backup_copies_each_finished_capture_day_once(tmp_path):
+    meta = tmp_path / "meta"
+    _raw_day(meta, "news", "2026-12-01", "a.json", "a.gz")
+    _raw_day(meta, "news", "2026-12-10", "b.json", "b.gz")
+    _raw_day(meta, "news", "2026-12-11", "c.json")  # may still be written at midnight
+    backups = tmp_path / "backups"
+
+    first = backup_raw(meta, backups, today=date(2026, 12, 12))
+    archive = backups / "raw" / "news" / "source=s" / "captured_date=2026-12-01.tar"
+    assert [p.name for p in first.written] == [
+        "captured_date=2026-12-01.tar",
+        "captured_date=2026-12-10.tar",
+    ]
+    assert first.kept == 2
+    with tarfile.open(archive) as tar:
+        assert sorted(tar.getnames()) == [
+            "raw/news/source=s/captured_date=2026-12-01",
+            "raw/news/source=s/captured_date=2026-12-01/a.gz",
+            "raw/news/source=s/captured_date=2026-12-01/a.json",
+        ]
+
+    # Packing rewrites a day's loose files; the copy already taken stays as it was.
+    for loose in (meta / "raw" / "news" / "source=s" / "captured_date=2026-12-01").iterdir():
+        loose.unlink()
+    (meta / "raw" / "news" / "source=s" / "captured_date=2026-12-01" / "pack.parquet").write_bytes(
+        b"p"
+    )
+    mtime = archive.stat().st_mtime_ns
+    second = backup_raw(meta, backups, today=date(2026, 12, 13))
+    assert [p.name for p in second.written] == ["captured_date=2026-12-11.tar"]
+    assert second.kept == 3
+    assert archive.stat().st_mtime_ns == mtime
+
+    # A day lost from the lake is still in the backup, and restores in place.
+    import shutil
+
+    shutil.rmtree(meta / "raw" / "news" / "source=s" / "captured_date=2026-12-10")
+    assert backup_raw(meta, backups, today=date(2026, 12, 14)).kept == 3
+    with tarfile.open(
+        backups / "raw" / "news" / "source=s" / "captured_date=2026-12-10.tar"
+    ) as tar:
+        tar.extractall(meta, filter="data")
+    assert (
+        meta / "raw" / "news" / "source=s" / "captured_date=2026-12-10" / "b.gz"
+    ).read_bytes() == b"b.gz"
+
+
+def test_raw_backup_waits_while_packing_holds_the_lock(tmp_path):
+    from equitylake_core.lock import exclusive_lock
+
+    meta = tmp_path / "meta"
+    _raw_day(meta, "news", "2026-12-01", "a.json")
+    with exclusive_lock(meta / "locks" / "raw-pack.lock"):
+        result = backup_raw(meta, tmp_path / "backups", today=date(2026, 12, 12))
+    assert result.busy and not result.written
+    assert backup_raw(meta, tmp_path / "backups", today=date(2026, 12, 12)).kept == 1
 
 
 def test_backup_refuses_a_missing_or_empty_meta(tmp_path):
@@ -200,13 +265,13 @@ def test_a_stale_dataset_fails_maintenance_but_a_source_probe_does_not(maintain_
 
 def test_full_audit_runs_on_its_weekday(maintain_env, monkeypatch):
     config, calls, _ = maintain_env
-    from cnequity.cli.quality_cmds import audit
 
-    def full(**options):
-        assert options["full"] and options["quality_only"]
+    def full(cfg, **options):
+        assert options["quality_only"]
         calls.append(["audit", "--full", "--quality-only"])
+        return 0
 
-    monkeypatch.setattr(audit, "callback", full)
+    monkeypatch.setattr("cnequity.cli.quality_cmds.full_audit", full)
     monkeypatch.setattr(
         "cnequity.cli.schedule_cmds.shanghai_today", lambda: date(2026, 10, 24)
     )  # a Saturday: the default full_audit_weekday is 6
@@ -215,7 +280,6 @@ def test_full_audit_runs_on_its_weekday(maintain_env, monkeypatch):
 
 
 def test_full_audit_runs_independently_and_records_findings_once(maintain_env, monkeypatch):
-    from cnequity.cli.quality_cmds import audit
     from cnequity.orchestrator.run_window import pending_full_audit
 
     config, calls, _ = maintain_env
@@ -227,11 +291,11 @@ def test_full_audit_runs_independently_and_records_findings_once(maintain_env, m
         "cnequity.cli.schedule_cmds._notify", lambda *args: notifications.append(args)
     )
 
-    def findings(**options):
+    def findings(cfg, **options):
         calls.append(options["quality_only"])
-        raise SystemExit(1)
+        return 1
 
-    monkeypatch.setattr(audit, "callback", findings)
+    monkeypatch.setattr("cnequity.cli.quality_cmds.full_audit", findings)
     assert pending_full_audit(config, saturday) == saturday
     assert _maintain(config, "--full-audit-only", "--notify").exit_code == 1
     assert pending_full_audit(config, saturday) is None
@@ -354,20 +418,23 @@ def test_an_invalid_vantage_fails_validation(config):
 
 
 def _runs(config, session, statuses):
-    import json
     import sqlite3
+    import uuid
     from contextlib import closing
 
-    config.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    from cnequity.orchestrator.manifest import Manifest
+    from equitylake_core.app import journal
+
+    Manifest(config.manifest_path)
     with closing(sqlite3.connect(config.manifest_path)) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS ingestion_runs "
-            "(job_name TEXT, status TEXT, metadata_json TEXT, started_at TEXT)"
-        )
         for group, status in statuses.items():
-            conn.execute(
-                "INSERT INTO ingestion_runs VALUES (?, ?, ?, ?)",
-                (f"daily:{group}", status, json.dumps({"trade_date": str(session)}), str(session)),
+            journal.insert_run(
+                conn,
+                uuid.uuid4().hex,
+                f"daily:{group}",
+                started_at=str(session),
+                status=status,
+                metadata={"trade_date": str(session)},
             )
         conn.commit()
 
@@ -448,7 +515,7 @@ def test_maintain_retries_the_owed_keys_without_failing_on_them(maintain_env, mo
     result = _maintain(config)
 
     assert result.exit_code == 0, result.output
-    assert ["backfill", "daily_bars", "--outstanding"] == calls[0][:3]
+    assert ["sync", "--datasets", "daily_bars", "--outstanding"] == calls[0][:4]
     assert calls[1][0] == "audit"  # the audit and gate see what the retry settled
     assert "Outstanding keys: daily_bars" in result.output
 

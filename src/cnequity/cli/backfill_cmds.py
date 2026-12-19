@@ -173,6 +173,9 @@ def backfill(
     To verify quickly rather than run the whole market, narrow the scope with `--symbols`.
 
     """
+    from cnequity.cli.sync_cmds import suggest_sync
+
+    suggest_sync("backfill", "cne backfill", f"cne sync --datasets {dataset} …")
     request = BackfillRequest(
         dataset=_require_known_dataset(dataset),
         start=parse_date_option(start_str, "--start"),
@@ -247,7 +250,7 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
             raise SystemExit(code)
         return
     if symbols is not None:
-        if not spec.backfill_symbols_in_window:
+        if not spec.backfill.backfill_symbols_in_window:
             _override_scope(cfg, dataset, symbols)
         if not plan:
             click.echo(
@@ -256,6 +259,8 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
                 ),
                 err=True,
             )
+    elif not plan:
+        _require_capture_enabled(cfg, dataset)
     set_backfill(cfg, **scope)
     start_d, end_d = request.start, request.end
     if plan:
@@ -295,10 +300,12 @@ def run_backfill(config_path: str, request: BackfillRequest) -> None:
         bars_before = _bar_fingerprint(cfg, bar_window)
     # Offset-paged sources (intraday) chunk by symbol, not by date, so each
     # symbol pays for locating the window only once.
-    if spec.backfill_chunk_symbols and start_d and end_d:
-        result = _backfill_symbol_chunked(cfg, dataset, start_d, end_d, spec.backfill_chunk_symbols)
-    elif spec.backfill_chunk_days and start_d and end_d:
-        result = _backfill_chunked(cfg, dataset, start_d, end_d, spec.backfill_chunk_days)
+    if spec.backfill.backfill_chunk_symbols and start_d and end_d:
+        result = _backfill_symbol_chunked(
+            cfg, dataset, start_d, end_d, spec.backfill.backfill_chunk_symbols
+        )
+    elif spec.backfill.backfill_chunk_days and start_d and end_d:
+        result = _backfill_chunked(cfg, dataset, start_d, end_d, spec.backfill.backfill_chunk_days)
     else:
         result = _backfill_once(cfg, dataset)
     if dataset in {"minute_bars", "minute_bars_5m"} and result.get("rows_written"):
@@ -681,20 +688,20 @@ def _backfill_plan(cfg, dataset, start, end, symbols, workers, repair_modes) -> 
 
     spec = get_dataset(dataset)
     registered = {
-        "primary": spec.primary_source,
-        "backup": spec.backup_source,
-        "backfill": spec.backfill_source,
-        "supplementary": list(spec.supplementary_sources),
-        "repair_only": list(spec.repair_sources),
+        "primary": spec.sources.primary_source,
+        "backup": spec.sources.backup_source,
+        "backfill": spec.sources.backfill_source,
+        "supplementary": list(spec.sources.supplementary_sources),
+        "repair_only": list(spec.sources.repair_sources),
     }
     names = {
         name
         for name in (
-            spec.primary_source,
-            spec.backup_source,
-            spec.backfill_source,
-            *spec.supplementary_sources,
-            *spec.repair_sources,
+            spec.sources.primary_source,
+            spec.sources.backup_source,
+            spec.sources.backfill_source,
+            *spec.sources.supplementary_sources,
+            *spec.sources.repair_sources,
         )
         if name
     }
@@ -767,8 +774,8 @@ def _backfill_plan(cfg, dataset, start, end, symbols, workers, repair_modes) -> 
         "checkpoint": {"watermark": _watermark(cfg, dataset)},
         "margin_source": cfg.margin_trading_source if dataset == "margin_trading" else None,
         "source_note": "The registered source describes capability; per-market routing and explicit repair modes are in the fetch guide, and the actual source is written into the data rows",
-        "chunk_symbols": spec.backfill_chunk_symbols,
-        "chunk_days": spec.backfill_chunk_days,
+        "chunk_symbols": spec.backfill.backfill_chunk_symbols,
+        "chunk_days": spec.backfill.backfill_chunk_days,
         "earliest_available": spec.history_bounds(shanghai_today(), cfg)[0],
         "requests": None,
         "cold_request_lower_bound": cold_minimum,
@@ -1116,6 +1123,22 @@ SCOPED_DATASETS: dict[str, str] = {
 }
 
 
+def _require_capture_enabled(cfg, dataset: str) -> None:
+    """Refuse a backfill of an opt-in capture that is off.
+
+    Its step returns early when the config leaves it off, so the run used to
+    report success with 0 rows and no reason.
+    """
+    block = SCOPED_DATASETS.get(dataset)
+    if block is None or getattr(cfg, f"{block}_enabled", True):
+        return
+    raise click.ClickException(
+        _(
+            "{dataset} capture is off ([{block}].enabled = false), so this backfill would fetch nothing. Set [{block}].enabled = true in the config, or name the symbols for a one-off pull with --symbols."
+        ).format(dataset=dataset, block=block)
+    )
+
+
 def _override_scope(cfg, dataset: str, symbols: list[str]) -> None:
     """Point *dataset* at exactly *symbols* for this run only.
 
@@ -1453,10 +1476,12 @@ def _run_backfill(cfg, dataset: str, start: date | None, end: date | None) -> di
     if end is not None:
         set_backfill(cfg, end=end)
     spec = get_dataset(dataset)
-    if spec.backfill_chunk_symbols and start and end:
-        return _backfill_symbol_chunked(cfg, dataset, start, end, spec.backfill_chunk_symbols)
-    if spec.backfill_chunk_days and start and end:
-        return _backfill_chunked(cfg, dataset, start, end, spec.backfill_chunk_days)
+    if spec.backfill.backfill_chunk_symbols and start and end:
+        return _backfill_symbol_chunked(
+            cfg, dataset, start, end, spec.backfill.backfill_chunk_symbols
+        )
+    if spec.backfill.backfill_chunk_days and start and end:
+        return _backfill_chunked(cfg, dataset, start, end, spec.backfill.backfill_chunk_days)
     return _backfill_once(cfg, dataset)
 
 
@@ -1472,7 +1497,9 @@ def _backfill_once(cfg, dataset: str) -> dict:
     if dataset in {"announcement_index", "regulatory_events"}:
         start = backfill_of(cfg).start or date(2010, 1, 1)
         end = backfill_of(cfg).end or shanghai_today()
-        return _backfill_chunked(cfg, dataset, start, end, get_dataset(dataset).backfill_chunk_days)
+        return _backfill_chunked(
+            cfg, dataset, start, end, get_dataset(dataset).backfill.backfill_chunk_days
+        )
     engine = JobEngine(cfg)
     _recover_compactable_backfill_staging(engine, dataset)
     # Do not finish_run until after compact — otherwise a kill between the two

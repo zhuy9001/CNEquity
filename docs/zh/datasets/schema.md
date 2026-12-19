@@ -1,9 +1,9 @@
 # 字段与单位
 
-此页用于查列名、类型、单位与数据语义。主键、版本、分区字段和历史能力可用 `cne contract show <数据集>` 查阅。见[数据与覆盖](catalog.md)和[查询与研究](query-guide.md)。
+此页用于查列名、类型、单位与数据语义。主键、版本、分区字段和历史能力可用 `cne contract show <数据集>` 查阅。见[数据与覆盖](catalog.md)和[查询与研究](../query/guide.md)。
 
 - A 股个股日线成交量单位为股。使用旧版数据时查阅[目标版本说明](https://github.com/rootSunc/CNEquity/releases)。
-- `fetched_at` 是 UTC 抓取时间。PIT 数据集的可选时间列和可见性规则见[财报的时点口径](query-guide.md#pit)。
+- `fetched_at` 是最后写入这一行的那次抓取的 UTC 时间。一次抓取发现值没变，不会为此改写分区，行保留原来的时间；同一分区因为别的行变了而重写时，重新抓到的行带上新时间。PIT 数据集的可选时间列和可见性规则见[财报的时点口径](../query/guide.md#pit)。
 
 ## 按分层速查 {#tier-index}
 
@@ -14,7 +14,7 @@
 | 分层 | 数据集 |
 |---|---|
 | **L0 基础参考** | [`instruments`](#instruments) · [`name_history`](#name_history) · [`convertible_bonds`](#convertible_bonds) · [`convertible_bond_coupons`](#convertible_bond_coupons) · [`executives`](#executives) · [`etf_profiles`](#etf_profiles) · [`trading_calendar`](#trading_calendar) · [`trading_status`](#trading_status) |
-| **L1 行情** | [`convertible_bond_bars`](#convertible_bond_bars) · [`limit_prices`](#limit_prices) · [`daily_bars`](#daily_bars) · [`index_bars`](#index_bars) · [`minute_bars`](#minute_bars) · [`minute_bars_5m`](#minute_bars) · [`trade_ticks`](#trade_ticks) · [`adj_factors`](#adj_factors) · [`minute_bars_15m`](#minute_bars_15m) · [`minute_bars_30m`](#minute_bars_15m) · [`minute_bars_60m`](#minute_bars_15m) · [`delisting_events`](#delisting_events) |
+| **L1 行情** | [`convertible_bond_bars`](#convertible_bond_bars) · [`limit_prices`](#limit_prices) · [`daily_bars`](#daily_bars) · [`index_bars`](#index_bars) · [`minute_bars`](#minute_bars) · [`minute_bars_5m`](#minute_bars) · [`trade_ticks`](#trade_ticks) · [`adj_factors`](#adj_factors) · [`minute_bars_15m`](#minute_bars_15m) · [`minute_bars_30m`](#minute_bars_15m) · [`minute_bars_60m`](#minute_bars_15m) · [`delisting_events`](#delisting_events) · [`delisting_evidence`](#delisting_evidence) |
 | **L2 公司事件** | [`holder_trades`](#holder_trades) · [`share_repurchases`](#share_repurchases) · [`earnings_forecasts`](#earnings_forecasts) · [`investor_visits`](#investor_visits) · [`convertible_bond_calls`](#convertible_bond_calls) · [`convertible_bond_conversions`](#convertible_bond_conversions) · [`corporate_actions`](#corporate_actions) · [`announcement_index`](#announcement_index) · [`earnings_disclosure_schedule`](#earnings_disclosure_schedule) |
 | **L3 基本面** | [`business_segments`](#business_segments) · [`executive_compensation`](#executive_compensation) · [`financial_statement_items`](#financial_statement_items) · [`share_structure`](#share_structure) · [`shareholder_counts`](#shareholder_counts) · [`top_holders`](#top_holders) · [`valuation_metrics`](#valuation_metrics) · [`analyst_consensus`](#analyst_consensus) · [`broker_forecasts`](#broker_forecasts) |
 | **L4 资金面** | [`fund_flow_tushare`](#fund_flow_tushare) · [`chip_distribution`](#chip_distribution) · [`northbound_top10`](#northbound_top10) · [`limit_events`](#limit_events) · [`hot_money_traders`](#hot_money_traders) · [`hot_money_trades`](#hot_money_trades) · [`limit_ladder`](#limit_ladder) · [`kpl_limit_ups`](#kpl_limit_ups) · [`fund_flow_ths_tushare`](#fund_flow_ths_tushare) · [`fund_flow`](#fund_flow) · [`margin_trading`](#margin_trading) · [`northbound_holdings`](#northbound_holdings) · [`northbound_flows`](#northbound_flows) · [`dragon_tiger`](#dragon_tiger) · [`block_trades`](#block_trades) · [`institutional_holdings`](#institutional_holdings) · [`fund_flow_ths`](#fund_flow_ths) |
@@ -113,9 +113,8 @@
 包括每只证券首次状态记录之前的历史；缺状态、派生成交、ST 未知和排除原因分别报告。
 该报告只检查有成交的键，不证明停牌日期或全部历史 ST 已完整覆盖。
 
-用 `cne repair status-traded --start YYYY-MM-DD --end YYYY-MM-DD` 离线预览补缺，
-核对后加 `--apply` 发布并保留旧版本。建议按年或月分段；执行时重新核对当前已提交版本。
-严格的历史股票池读取仍需独立 ST 证据，成交补行不会解除该要求。
+每日维护（`cne run maintain`）会离线找出这类缺行并补上：先按当前已提交版本重新核对，
+再发布新版本，旧版本保留。严格的历史股票池读取仍需独立 ST 证据，成交补行不会解除该要求。
 
 **读旧湖不会出错。** 旧行把 ST 编码成 `status="st"`，`validate_dataframe` 在读入时
 自动升级（见 `cnequity/domain/trading_status.py`），物理文件不需要改写。
@@ -458,7 +457,7 @@
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
-主键 `(symbol, trade_date)`，按日分区。保存行情、合约、利率、模型代码与输出内容指纹；任一依赖改变、收据缺失或结果过旧均触发重算。`--start/--end` 指定窗口，`--full` 强制全量；局部重算不把其他日期错误标为已更新，也不回拨水位。详见 [衍生品研究指南](query-guide.md#intraday-and-derivatives)。
+主键 `(symbol, trade_date)`，按日分区。保存行情、合约、利率、模型代码与输出内容指纹；任一依赖改变、收据缺失或结果过旧均触发重算。`--start/--end` 指定窗口，`--full` 强制全量；局部重算不把其他日期错误标为已更新，也不回拨水位。详见 [衍生品研究指南](../query/guide.md#intraday-and-derivatives)。
 
 #### commodity_bars
 
@@ -795,11 +794,12 @@ PIT 查询过滤 `announce_date <= as_of`。
 `cne migrate` 的 `industry-levels` 为这些行补上所存板块本身及其上级的层级列，下级保持为空，`industry_code` 不改；
 按层级统计请读 `l1_*`..`l3_*`，不要读这些行的 `industry_code`。
 
-行业代码本身不是身份：申万 2021-07-30 换代时复用了旧代码字符串。`cne derive industry_taxonomy` 把每个行业写成
-`industry_id = 体系:版本:代码`（如 `sw:2014:480101`、`sw:2021:480101`、`eastmoney:board:1279`）存到
-`meta/industry_taxonomy.parquet`，含层级、名称、上级 `parent_id`、首末出现的快照日和最大成员数；申万版本按快照日判定。
-`cne derive industry_crosswalk` 在两边都有完整快照的同一天比较申万与东财同层级行业的成员，把每对行业的重叠证据和关系
-（`equivalent`、`left_within_right`、`right_within_left`、`partial`）追加到 `meta/industry_crosswalk.parquet`；只是证据，不合并身份。
+行业代码本身不是身份：申万 2021-07-30 换代时复用了旧代码字符串。SQL 视图 `industry_taxonomy` 把每个行业写成
+`industry_id = 体系:版本:代码`（如 `sw:2014:480101`、`sw:2021:480101`、`eastmoney:board:1279`），
+含层级、名称、上级 `parent_id`、首末出现的快照日和最大成员数；申万版本按快照日判定。
+视图 `industry_crosswalk` 在两边都有完整快照的每一天比较申万与东财同层级行业的成员，给出每对行业的重叠证据和关系
+（`equivalent`、`left_within_right`、`right_within_left`、`partial`）；只是证据，不合并身份。
+两者都在读取时由 `industry_members` 算出，跟随读取方固定的快照，例如 `cne query --sql "SELECT * FROM industry_taxonomy"`。
 
 #### macro_indicators
 
@@ -1752,6 +1752,27 @@ Tushare `stk_rewards` 高管薪酬与持股；需在 `[sources.tushare]` 配置�
 | data_version | string | 溯源 |
 | fetched_at | timestamp | 溯源 |
 
+#### delisting_evidence
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string |  |
+| status | string | `sina` 行：`delisted`（已退市）或 `never_issued`（代码从未发行）；`baostock` 行恒为 `delisted` |
+| last_traded_date | date | `sina` 行：最后一个有成交的交易日 |
+| list_date | date | `baostock` 行：上市日期 |
+| delist_date | date | `baostock` 行：正式退市日期 |
+| source | string | `sina`（退市目录探测）或 `baostock`（证券基本资料） |
+| data_version | string |  |
+| fetched_at | timestamp |  |
+
 ### 导出 Parquet
 
-从已发布的数据导出，见[导出 Parquet](query-guide.md#parquet)。
+从已发布的数据导出，见[导出 Parquet](../query/guide.md#parquet)。
+
+## 下一步 {#next}
+
+| 想做什么 | 去看 |
+|---|---|
+| 查有哪些数据、覆盖到哪 | [数据与覆盖](catalog.md) |
+| 读取并按研究口径查询 | [查询与研究](../query/guide.md) |
+| 查财报科目代码 | [财务报表科目](financial-items.md) |

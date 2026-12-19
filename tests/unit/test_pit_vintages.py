@@ -427,3 +427,120 @@ def test_source_times_are_dated_in_shanghai_not_utc():
             frame, "announcement_index", as_of=day + timedelta(days=1), pit_mode=mode
         )
         assert sorted(after["announcement_id"]) == ["a", "b"]
+
+
+def _sourced(source: str, value: float, fetched: str) -> dict:
+    return {**_row(_ORIGINAL, value, fetched), "source": source}
+
+
+def _publish(cfg: Config, rows: list[dict]) -> None:
+    StagingWriter(cfg.staging_root).write_batch(_DATASET, "run-sources", "batch", _frame(rows))
+    compact_into_lake(cfg, _DATASET, "run-sources", partition_col="report_period")
+
+
+def test_a_later_backfill_copy_does_not_displace_a_daily_observation(tmp_path):
+    """Two sources' copies of one announced version: the evidence class decides, not fetch order."""
+    cfg = Config(data_root=tmp_path)
+    _publish(
+        cfg,
+        [
+            _sourced("ths_official", 100.0, "2024-04-21T09:00:00Z"),
+            _sourced("eastmoney_backfill", 100.4, "2026-08-22T09:00:00Z"),
+        ],
+    )
+    current = load(_DATASET, config=cfg, as_of="2026-12-01", items=["revenue"])
+    assert current["item_value"].to_list() == [100.0]
+    assert current["source"].to_list() == ["ths_official"]
+    history = load(_DATASET, config=cfg, as_of="2026-12-01", items=["revenue"], all_vintages=True)
+    assert history["source"].to_list() == ["ths_official"]
+
+
+def test_the_original_filing_outranks_every_vendor_copy(tmp_path):
+    cfg = Config(data_root=tmp_path)
+    _publish(
+        cfg,
+        [
+            _sourced("cninfo_original", 99.0, "2024-05-01T09:00:00Z"),
+            _sourced("eastmoney", 100.0, "2024-06-01T09:00:00Z"),
+        ],
+    )
+    current = load(_DATASET, config=cfg, as_of="2024-07-01", items=["revenue"])
+    assert current["source"].to_list() == ["cninfo_original"]
+
+
+def test_copies_in_one_evidence_class_keep_the_later_observation(tmp_path):
+    cfg = Config(data_root=tmp_path)
+    _publish(
+        cfg,
+        [
+            _sourced("eastmoney_backfill", 100.0, "2026-08-01T09:00:00Z"),
+            _sourced("tdx_fin_backfill", 100.0000001, "2026-08-02T09:00:00Z"),
+        ],
+    )
+    current = load(_DATASET, config=cfg, as_of="2026-12-01", items=["revenue"])
+    assert current["source"].to_list() == ["tdx_fin_backfill"]
+
+
+def test_a_later_sweep_under_any_name_does_not_outrank_a_copy_seen_at_the_time(tmp_path):
+    """Evidence is when a copy was observed, not what its source is called."""
+    cfg = Config(data_root=tmp_path)
+    _publish(
+        cfg,
+        [
+            _sourced("eastmoney", 100.0, "2024-04-21T09:00:00Z"),
+            _sourced("ths_official", 104.0, "2026-09-12T09:00:00Z"),
+        ],
+    )
+    current = load(_DATASET, config=cfg, as_of="2026-12-01", items=["revenue"])
+    assert current["source"].to_list() == ["eastmoney"]
+
+
+def test_a_correction_read_within_the_reconciliation_window_replaces_the_first_read(tmp_path):
+    cfg = Config(data_root=tmp_path)
+    _publish(
+        cfg,
+        [
+            _sourced("eastmoney", 100.0, "2024-04-21T09:00:00Z"),
+            _sourced("eastmoney", 101.0, "2024-05-15T09:00:00Z"),
+        ],
+    )
+    current = load(_DATASET, config=cfg, as_of="2024-07-01", items=["revenue"])
+    assert current["item_value"].to_list() == [101.0]
+
+
+def test_a_copy_in_the_current_data_shape_outranks_an_older_one(tmp_path):
+    """A v1 copy predates ``float_a_shares``; a timely read cannot bring the null back."""
+    cfg = Config(data_root=tmp_path)
+    base = {
+        "symbol": "000001.SZ",
+        "change_date": date(2024, 6, 28),
+        "announce_date": date(2024, 6, 28),
+        "total_shares": 1000.0,
+        "float_shares": 800.0,
+        "restricted_shares": 200.0,
+        "free_float_shares": 700.0,
+        "change_reason": "定期报告",
+    }
+    frame = pl.DataFrame(
+        [
+            {
+                **base,
+                "float_a_shares": None,
+                "source": "eastmoney",
+                "data_version": "v1",
+                "fetched_at": "2024-06-29T09:00:00Z",
+            },
+            {
+                **base,
+                "float_a_shares": 800.0,
+                "source": "eastmoney_backfill",
+                "data_version": "v2",
+                "fetched_at": "2026-10-27T09:00:00Z",
+            },
+        ],
+        schema_overrides={"float_a_shares": pl.Float64},
+    ).with_columns(pl.col("fetched_at").str.to_datetime(time_unit="us", time_zone="UTC"))
+    StagingWriter(cfg.staging_root).write_batch("share_structure", "run-shape", "batch", frame)
+    compact_into_lake(cfg, "share_structure", "run-shape", partition_col="change_date")
+    current = load("share_structure", config=cfg, as_of="2026-12-01")
+    assert current["float_a_shares"].to_list() == [800.0]

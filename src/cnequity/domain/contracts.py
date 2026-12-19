@@ -141,28 +141,25 @@ def _metadata(spec: DatasetSpec) -> dict[str, Any]:
             if spec.pit
             else {}
         ),
-        "primary_source": spec.primary_source,
-        "backup_source": spec.backup_source,
-        "backfill_source": spec.backfill_source,
+        "primary_source": spec.sources.primary_source,
+        "backup_source": spec.sources.backup_source,
+        "backfill_source": spec.sources.backfill_source,
         "max_staleness_days": spec.max_staleness_days,
         "required": spec.required,
         "empty_severity": spec.empty_severity,
         "history_horizon_days": spec.history_horizon_days,
         "history_floor_date": spec.history_floor_date,
         "source_retired_date": spec.source_retired_date,
-        "backfill_chunk_days": spec.backfill_chunk_days,
-        "backfill_chunk_symbols": spec.backfill_chunk_symbols,
+        "backfill_chunk_days": spec.backfill.backfill_chunk_days,
+        "backfill_chunk_symbols": spec.backfill.backfill_chunk_symbols,
         "intraday_frequency": spec.intraday_frequency,
         "row_grain": spec.row_grain,
         "coverage_mode": spec.coverage_mode,
         "schema_version": spec.schema_version,
-        "contract_level": spec.contract_level,
-        "compatibility": spec.compatibility,
         "unit_contract": spec.unit_contract,
-        "reconciliation_lookback_days": spec.reconciliation_lookback_days,
-        "reconciliation_lookback_mode": spec.reconciliation_lookback_mode,
+        "reconciliation_lookback_days": spec.reconcile.reconciliation_lookback_days,
+        "reconciliation_lookback_mode": spec.reconcile.reconciliation_lookback_mode,
         "append_only": spec.append_only,
-        "negative_evidence_ttl_days": spec.negative_evidence_ttl_days,
     }
 
 
@@ -196,7 +193,6 @@ def _record(
     record = {
         "name": name,
         "schema_version": spec.schema_version,
-        "contract_level": spec.contract_level,
         "pit_grade": spec.pit_grade,
         "pit_quality": spec.pit_quality,
         "pit_modes": sorted(_PIT_MODES),
@@ -207,7 +203,6 @@ def _record(
             else {}
         ),
         "availability_col": spec.availability_col,
-        "compatibility": _json_value(spec.compatibility),
         "unit_contract": _json_value(spec.unit_contract),
         "schema": columns,
         # ``columns`` is a friendly alias retained in the public JSON.  Keep a
@@ -324,46 +319,56 @@ def contract_fingerprint(value: Any = None) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
-# Fields that say where rows come from or how the writer schedules and grades
-# fetches. Swapping a primary for a backup source changes none of the rows a
-# reader gets back, so downstream evidence keyed on the data contract must not
-# be invalidated by it; a source switch that does rewrite history shows up in
-# the revision's changed partitions instead.
-OPERATIONAL_CONTRACT_FIELDS = frozenset(
+# The fields that describe the stored rows: their columns, key, layout, units
+# and point-in-time meaning. A revision and a snapshot record the fingerprint of
+# these alone, so moving a source, a staleness tolerance or a backfill setting
+# leaves every recorded fingerprint meaning what it did. The public contract
+# document still carries every field, and ``contract diff`` still reports them.
+SHAPE_CONTRACT_FIELDS = frozenset(
     {
-        "primary_source",
-        "backup_source",
-        "backfill_source",
-        "source_retired_date",
-        "backfill_chunk_days",
-        "backfill_chunk_symbols",
-        "max_staleness_days",
-        "empty_severity",
-        "negative_evidence_ttl_days",
-        "reconciliation_lookback_days",
-        "reconciliation_lookback_mode",
-        "tier",
-        "required",
+        "name",
+        "layer",
+        "schema",
+        "columns",
+        "primary_key",
+        "primary_keys",
+        "schema_version",
+        "partition_col",
+        "partition_granularity",
+        "date_col",
+        "query_date_col",
+        "intraday_frequency",
+        "row_grain",
+        "unit_contract",
+        "pit",
+        "pit_grade",
+        "pit_quality",
+        "pit_modes",
+        "pit_storage_columns",
+        "pit_storage_dtypes",
     }
 )
 
 
-def data_contract_fingerprint(name: str) -> str:
-    """Fingerprint one dataset's contract without its operational fields.
+def _shape(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in record.items() if key in SHAPE_CONTRACT_FIELDS}
+
+
+def data_contract_fingerprint(name: str | None = None) -> str:
+    """Fingerprint the shape of one dataset's rows, or of every dataset's.
 
     Unlike :func:`contract_fingerprint`, this moves only when the shape or
     meaning of the stored rows changes (columns, types, keys, partitioning,
-    PIT semantics), not when the sources or fetch schedule are re-ordered.
+    units, PIT semantics), not when sources, schedules or backfill settings do.
+    It is what revisions and snapshots record.
     """
 
+    if name is None:
+        datasets = build_contract(include_fingerprint=False)["datasets"]
+        return contract_fingerprint({n: _shape(r) for n, r in sorted(datasets.items())})
     if name not in DATASETS:
         raise ValueError(f"unknown dataset {name!r}")
-    record = {
-        key: value
-        for key, value in dataset_contract(name).items()
-        if key not in OPERATIONAL_CONTRACT_FIELDS
-    }
-    return contract_fingerprint(record)
+    return contract_fingerprint(_shape(dataset_contract(name)))
 
 
 def contract_json(value: Any = None, *, indent: int | None = 2) -> str:
@@ -472,9 +477,9 @@ def _column_is_nullable(record: Mapping[str, Any], column: str) -> bool:
 def _compatible_column_addition(new: Mapping[str, Any], column: str) -> bool:
     """Whether a newly introduced column is backward-compatible."""
 
-    # Missing compatibility metadata is how pre-contract documents represent
-    # the long-standing additive default.  An explicitly different policy is
-    # not allowed to waive a schema-version bump.
+    # Contracts after 0.28.0 carry no compatibility policy; documents up to
+    # it all said ``additive``.  An explicitly different policy in an old
+    # document is not allowed to waive a schema-version bump.
     policy = _field(new, "compatibility")
     return policy in (None, "additive") and _column_is_nullable(new, column)
 
@@ -532,6 +537,8 @@ def _validate_record(name: str, record: Any) -> list[str]:
     ):
         errors.append(f"datasets.{name}.schema_version: must be a positive integer")
 
+    # ``contract_level``, ``compatibility`` and ``negative_evidence_ttl_days``
+    # appear only in documents up to 0.28.0; they are still checked when present.
     contract_level = _field(record, "contract_level")
     if contract_level is not None and (not isinstance(contract_level, str) or not contract_level):
         errors.append(f"datasets.{name}.contract_level: must be a non-empty string")
@@ -727,19 +734,16 @@ def validate_contract(
                 errors.append(f"datasets.{name}.primary_key: does not match PRIMARY_KEYS")
             for field in (
                 "schema_version",
-                "contract_level",
                 "pit_grade",
                 "pit_quality",
                 "pit_modes",
                 "pit_storage_columns",
                 "pit_storage_dtypes",
                 "availability_col",
-                "compatibility",
                 "unit_contract",
                 "reconciliation_lookback_days",
                 "reconciliation_lookback_mode",
                 "append_only",
-                "negative_evidence_ttl_days",
             ):
                 actual_value = _field(actual, field)
                 if actual_value is not None and actual_value != expected[field]:

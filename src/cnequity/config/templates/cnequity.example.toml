@@ -29,9 +29,6 @@ batch_stale_seconds = 3600  # running batches without heartbeat for this long â†
 batch_stall_seconds = 600   # Linux process pool: no batch done and no heartbeat this long â†’ kill workers, retry in-process (0 = off)
 
 [incremental]
-# TTL for symbol/window-level source-empty evidence.  Set to 0 to retry every
-# missing key; instrument catalog revisions still invalidate live evidence.
-negative_evidence_ttl_days = 7
 # ISO weekday (1=Mon .. 7=Sun) on which datasets that declare a *shallow*
 # reconciliation window walk their full one instead; 0 disables tiering and
 # pays the full window on every run.
@@ -124,11 +121,6 @@ timeout_sec = 30
 # a refusal), or at once when "busy" survives every backoff.
 datacenter_breaker = true
 datacenter_breaker_strikes = 3
-# Fast-news lane (handshake + list host): after news_breaker_strikes refused
-# sweeps in a row it stays closed until local midnight, instead of sending one
-# more probe on every 15-minute tick. A dead proxy or a timeout does not count.
-news_breaker = true
-news_breaker_strikes = 3
 # 0 = count requests per day (meta/rate_limits/eastmoney_guard.json) without a cap;
 # set a cap from the measured count.
 datacenter_daily_budget = 0
@@ -796,7 +788,8 @@ datasets = ["stock_news", "research_reports"]
 [duckdb]
 path = "{data.root}/duckdb/cnequity.duckdb"
 memory_limit = "2GB"
-threads = 4
+# threads: unset uses every core, as load() does; set a number to cap queries.
+# threads = 4
 # Optional overrides for write, audit, export and maintenance connections.
 # Each accepts memory_limit, threads, temp_directory and max_temp_directory_size.
 # [duckdb.write]

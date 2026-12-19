@@ -277,9 +277,14 @@ def describe_lake(config: Config, *, include_empty: bool = False) -> dict:
             "honour adjustment, universe or point-in-time. A lake is what makes "
             "the rest of this contract true.",
         )
+    from cnequity.services.readiness import latest
+
     return {
         "data_root": str(config.data_root),
         "live_mode": live.enabled(config),
+        # The last `cne status --gate` / `cne check` verdict and when it was
+        # judged: usable, failing (a repair) or unproven (a setup problem).
+        "readiness": latest(config),
         "contract": contract,
         "datasets": rows,
         "summary": {
@@ -719,8 +724,10 @@ def run_sql(config: Config, *, sql: str, limit: int | None = None) -> dict:
     The tool the other five cannot replace: ranking, aggregation, and joins
     across datasets happen here rather than by paging rows into the agent's
     context and having it add them up. ``daily_bars_adj`` is a view with hfq_*
-    and open-lake qfq_* columns already computed; for a bounded historical qfq
-    window use the ``daily_bars_qfq(start_date, end_date)`` table macro.
+    and open-lake qfq_* columns already computed; for a bounded window use the
+    ``daily_bars_qfq(start_date, end_date)`` or ``daily_bars_hfq(start_date,
+    end_date)`` table macro, with ``symbols := [...]`` to read only those symbols;
+    minute bars and trade_ticks have ``<dataset>_hfq``/``_qfq`` macros alike.
     """
     from cnequity.query.views import views_connection
 

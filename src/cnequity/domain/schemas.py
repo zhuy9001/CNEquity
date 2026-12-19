@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 
 import polars as pl
@@ -9,6 +10,8 @@ from cnequity.domain.pit import (
     PIT_STORAGE_COLUMNS,
     PIT_STORAGE_DTYPES,
 )
+
+logger = logging.getLogger(__name__)
 
 PROVENANCE = ["source", "data_version", "fetched_at"]
 
@@ -1433,6 +1436,22 @@ DELISTING_EVENTS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
+#: What the strict research profiles prove survivorship coverage from, in the
+#: lake so a pinned snapshot gives the same verdict. One row per symbol and
+#: source: ``sina`` is the catalogue probe (``status`` delisted or
+#: never_issued, ``last_traded_date`` its last traded session); ``baostock``
+#: is the vendor identity observation (``list_date``, ``delist_date``).
+DELISTING_EVIDENCE_SCHEMA = {
+    "symbol": pl.Utf8,
+    "status": pl.Utf8,
+    "last_traded_date": pl.Date,
+    "list_date": pl.Date,
+    "delist_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
 DATASET_SCHEMAS = {
     "instruments": INSTRUMENTS_SCHEMA,
     "etf_profiles": ETF_PROFILES_SCHEMA,
@@ -1517,6 +1536,7 @@ DATASET_SCHEMAS = {
     "economic_events": ECONOMIC_EVENTS_SCHEMA,
     "market_holidays": MARKET_HOLIDAYS_SCHEMA,
     "delisting_events": DELISTING_EVENTS_SCHEMA,
+    "delisting_evidence": DELISTING_EVIDENCE_SCHEMA,
 }
 
 PRIMARY_KEYS = {
@@ -1637,6 +1657,7 @@ PRIMARY_KEYS = {
     "economic_events": ["event_id"],
     "market_holidays": ["holiday_id"],
     "delisting_events": ["symbol"],
+    "delisting_evidence": ["symbol", "source"],
 }
 
 
@@ -1812,6 +1833,45 @@ def _validate_finite_values(df: pl.DataFrame, dataset: str) -> None:
         )
 
 
+#: Within this of a whole number a float is noise from arithmetic (lots x 100).
+_NOISE = 1e-6
+
+
+def _note_integer_cast_loss(df: pl.DataFrame, dataset: str, schema: dict[str, pl.DataType]) -> None:
+    """Log a float column whose cast to its integer type changes values.
+
+    A measurement: the cast below truncates (1.5 -> 1, 12344.999999999998 ->
+    12344). Values are not changed here.
+    """
+    for col, dtype in schema.items():
+        if not dtype.is_integer() or col not in df.columns or not df.schema[col].is_float():
+            continue
+        value = pl.col(col)
+        off = (value - value.round(0)).abs()
+        found = df.select(
+            fractional=(off > _NOISE).sum(),
+            noise=((off > 0) & (off <= _NOISE)).sum(),
+            truncated=(
+                value.is_finite() & (value.cast(pl.Int64, strict=False) != value.round(0))
+            ).sum(),
+            rows=value.is_not_null().sum(),
+        ).row(0, named=True)
+        if not found["fractional"] and not found["noise"]:
+            continue
+        samples = df.filter(off > 0).get_column(col).head(3).to_list()
+        logger.info(
+            "integer-cast-loss dataset=%s column=%s rows=%d fractional=%d noise=%d "
+            "truncated=%d samples=%s",
+            dataset,
+            col,
+            found["rows"],
+            found["fractional"],
+            found["noise"],
+            found["truncated"],
+            samples,
+        )
+
+
 def validate_dataframe(
     df: pl.DataFrame,
     dataset: str,
@@ -1964,6 +2024,7 @@ def validate_dataframe(
     if missing and not allow_missing_optional:
         raise SchemaValidationError(f"dataset '{dataset}': missing columns {missing}")
 
+    _note_integer_cast_loss(df, dataset, {col: schema[col] for col in columns})
     casts = []
     for col in columns:
         dtype = schema[col]

@@ -193,7 +193,6 @@ def _published_derive(cfg, dataset: str):
         InputUnavailableError,
         step_outcome,
     )
-    from cnequity.orchestrator.run_lock import run_lock
     from cnequity.query.parquet_scan import has_dataset
     from cnequity.steps.finalize import (
         _record_dataset_result,
@@ -201,6 +200,7 @@ def _published_derive(cfg, dataset: str):
         publish_derived_revision,
     )
     from cnequity.storage.derived_output import DerivedOutput
+    from equitylake_core.runs import run_lock
 
     manifest = Manifest(cfg.manifest_path, config=cfg)
     run_id = manifest.start_run(f"derive:{dataset}", {"dataset": dataset})
@@ -358,10 +358,6 @@ def derive(
     `derive_industry_index`); the suspension derivation for `trading_status` runs automatically after init
     and after `cne backfill daily_bars`, and `cne backfill corporate_actions` also recomputes factors for the affected securities.
     So running them here is a repair or covers an earlier window, not part of a normal day.
-    `sector_routing` and `sector_code_map` are run by no schedule and only by hand.
-    `industry_taxonomy` writes one stable identity per industry (`system:version:code`, e.g. `sw:2021:480101`) to meta, also by hand.
-    `industry_crosswalk` adds member-overlap evidence between Shenwan and EastMoney industries for the latest day both have a full
-    snapshot (or the latest on or before `--end`); nothing is merged.
     `adj_factor_source` arbitrates conflicts between factors and corporate actions with Baostock; securities
     where Sina is shown wrong and Baostock agrees with the other events switch their whole factor to Baostock with `--apply`.
     `futures_continuous` and `option_greeks` update daily in the `derivatives` group.
@@ -438,7 +434,7 @@ def derive(
         emit_json(summary, indent=2, default=str)
     elif name in RESAMPLED_MINUTE_DATASETS:
         from cnequity.derive.minute_resample import derive_minute_resample, resample_has_gaps
-        from cnequity.orchestrator.run_lock import run_lock
+        from equitylake_core.runs import run_lock
 
         with (
             run_lock(cfg.meta_root, f"derive-{name}", blocking=True),
@@ -462,38 +458,12 @@ def derive(
         )
         if exit_code:
             raise SystemExit(exit_code)
-    elif name == "sector_routing":
-        from cnequity.derive.sector_routing import derive_sector_routing
-
-        try:
-            summary = derive_sector_routing(cfg)
-        except RuntimeError as exc:  # missing input or source: the message says what to do
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str)
-    elif name == "sector_code_map":
-        from cnequity.derive.sector_code_map import derive_sector_code_map
-
-        try:
-            summary = derive_sector_code_map(cfg)
-        except RuntimeError as exc:  # missing input or source: the message says what to do
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str)
-    elif name == "industry_taxonomy":
-        from cnequity.derive.industry_taxonomy import derive_industry_taxonomy
-
-        try:
-            summary = derive_industry_taxonomy(cfg)
-        except RuntimeError as exc:  # missing input: the message says what to do
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str)
-    elif name == "industry_crosswalk":
-        from cnequity.derive.industry_crosswalk import derive_industry_crosswalk
-
-        try:
-            summary = derive_industry_crosswalk(cfg, as_of=end)
-        except RuntimeError as exc:  # no same-day evidence yet: the message says what to run
-            raise click.ClickException(str(exc)) from exc
-        emit_json(summary, indent=2, default=str, ensure_ascii=False)
+    elif name in ("industry_taxonomy", "industry_crosswalk"):
+        raise click.ClickException(
+            _(
+                '{name} is a SQL view now; read it with: cne query --sql "SELECT * FROM {name}"'
+            ).format(name=name)
+        )
     else:
         raise click.ClickException(_("Unknown derive target: {name}").format(name=name))
 
@@ -517,7 +487,7 @@ def derive(
     show_default=True,
     help=(
         N_(
-            "Offer meta/source_snapshots run_id directories older than this many days (the latest one per dataset / source is always kept)."
+            "Offer meta/source_snapshots run_id directories older than this many days whose every reading a newer run repeats (the latest one per dataset / source is always kept)."
         )
     ),
 )
@@ -790,8 +760,9 @@ def _delete_preview_selection(cfg, selection: _Selection) -> None:
         deleted["run_logs"] = {"removed": len(logs.removed), "bytes_freed": logs.bytes_freed}
     if selection.snapshot_run_dirs and _confirm(
         _(
-            "Delete {count} source snapshot runs older than {days} days? The newest run per "
-            "dataset and source, and held runs, stay."
+            "Delete {count} source snapshot runs older than {days} days that newer runs repeat? "
+            "The newest run per dataset and source, held runs, and runs with a reading no "
+            "newer run repeats stay."
         ).format(count=selection.snapshot_run_dirs, days=selection.snapshot_retention_days)
     ):
         snaps = clean_source_snapshots(

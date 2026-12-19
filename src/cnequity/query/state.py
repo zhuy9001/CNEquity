@@ -142,6 +142,28 @@ def dataset_revisions(
     )
 
 
+def attempted_datasets(config: Config) -> frozenset[str]:
+    """Datasets some run of this lake has tried to build; a skip does not count.
+
+    A dataset with no published data and no attempt is one whose schedule
+    group has not run here yet, not one that failed: a lake just out of
+    ``cne init`` holds the market pack and nothing else.
+    """
+    path = config.manifest_path
+    if not path.exists():
+        return frozenset()
+    with closing(connect_readonly(path)) as connection:
+        try:
+            rows = connection.execute(
+                "SELECT DISTINCT dataset FROM dataset_results WHERE status != 'skipped'"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc):
+                return frozenset()
+            raise
+    return frozenset(row[0] for row in rows)
+
+
 def dataset_attempt(
     dataset: str,
     *,
@@ -172,7 +194,7 @@ def dataset_attempt(
                 SELECT r.run_id, r.started_at, r.finished_at, r.status AS run_status,
                        d.stage, d.status, d.error_code, d.error_message
                 FROM dataset_results d
-                JOIN ingestion_runs r ON r.run_id = d.run_id
+                JOIN runs r ON r.run_id = d.run_id
                 WHERE d.dataset = ?
                 ORDER BY r.started_at DESC, r.run_id DESC,
                     CASE d.status

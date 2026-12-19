@@ -260,7 +260,7 @@ class Config:
     on_demand_datasets: list[str] = field(default_factory=list)
     duckdb_path: Path | None = None
     duckdb_memory_limit: str = DEFAULT_READ_MEMORY
-    duckdb_threads: int = DEFAULT_READ_THREADS
+    duckdb_threads: int | None = DEFAULT_READ_THREADS
     # Who owns `margin_trading` rows: "exchange" (SSE + SZSE, the bodies that
     # compile the balances) or "eastmoney". The exchange path matched EastMoney
     # exactly on every compared field and carries more securities, but SSE does
@@ -381,12 +381,6 @@ class Config:
     # `cne run maintain` packs archive days at least this old into two Parquet
     # files each (storage/raw_pack.py); 0 leaves every day as loose files.
     raw_archive_pack_after_days: int = 7
-    # How long a source-empty observation may suppress another expensive
-    # per-symbol retry.  The evidence is still invalidated by instrument /
-    # status identity changes; this TTL is only a bound on a quiet source.
-    # Keep the option at the end so historical positional Config(...) callers
-    # retain their argument order.
-    negative_evidence_ttl_days: int = 7
     # ISO weekday (1=Mon..7=Sun) on which datasets that declare a shallow
     # reconciliation window walk their full one instead. 0 disables tiering.
     deep_reconciliation_dow: int = 6
@@ -410,10 +404,6 @@ class Config:
     # once on "busy" through every backoff. It serves most EastMoney datasets.
     eastmoney_datacenter_breaker: bool = True
     eastmoney_datacenter_breaker_strikes: int = 3
-    # Fast-news lane (handshake + list host): after this many refused sweeps in a
-    # row it is closed until local midnight instead of probing on every tick.
-    eastmoney_news_breaker: bool = True
-    eastmoney_news_breaker_strikes: int = 3
     # Requests per local day; 0 counts them (meta/rate_limits/eastmoney_guard.json)
     # without a cap. Set a cap from measured usage, not a guess: backfills of the
     # large reports legitimately need thousands.
@@ -645,6 +635,12 @@ class Config:
             # Backfillable, but a day's consensus is only seen live: the
             # rolling capture is the point-in-time record of each forecast.
             "economic_calendar",
+            # Backfillable from 同花顺, but only ~25 days back: the daily capture
+            # is the only record of anything older.
+            "news_headlines",
+            # EastMoney shows only today's membership; the Shenwan backfill is
+            # another classification. About 4 pages (~1 MB) a day.
+            "industry_members",
         } or (
             # A snapshot this config can replay by date (a keyed history source
             # with its credentials) has an honest historical source after all.
@@ -1085,8 +1081,6 @@ def load_config(path: str | Path) -> Config:
     eastmoney_proxy_hosts: tuple[str, ...] = ()
     eastmoney_datacenter_breaker = True
     eastmoney_datacenter_breaker_strikes = 3
-    eastmoney_news_breaker = True
-    eastmoney_news_breaker_strikes = 3
     eastmoney_datacenter_daily_budget = 0
     eastmoney_daily_budget = 0
     # datacenter's own lane (source "eastmoney_dc"). It ran at 0.5 s / 4 in
@@ -1145,10 +1139,6 @@ def load_config(path: str | Path) -> Config:
                 eastmoney_datacenter_breaker = bool(val["datacenter_breaker"])
             if name == "eastmoney" and val.get("datacenter_breaker_strikes") is not None:
                 eastmoney_datacenter_breaker_strikes = int(val["datacenter_breaker_strikes"])
-            if name == "eastmoney" and val.get("news_breaker") is not None:
-                eastmoney_news_breaker = bool(val["news_breaker"])
-            if name == "eastmoney" and val.get("news_breaker_strikes") is not None:
-                eastmoney_news_breaker_strikes = int(val["news_breaker_strikes"])
             if name == "eastmoney" and val.get("datacenter_daily_budget") is not None:
                 eastmoney_datacenter_daily_budget = int(val["datacenter_daily_budget"])
             if name == "eastmoney" and val.get("daily_budget") is not None:
@@ -1421,8 +1411,6 @@ def load_config(path: str | Path) -> Config:
         eastmoney_proxy_hosts=eastmoney_proxy_hosts,
         eastmoney_datacenter_breaker=eastmoney_datacenter_breaker,
         eastmoney_datacenter_breaker_strikes=eastmoney_datacenter_breaker_strikes,
-        eastmoney_news_breaker=eastmoney_news_breaker,
-        eastmoney_news_breaker_strikes=eastmoney_news_breaker_strikes,
         eastmoney_datacenter_daily_budget=eastmoney_datacenter_daily_budget,
         eastmoney_daily_budget=eastmoney_daily_budget,
         ths_js_runtime=ths_js_runtime,
@@ -1516,7 +1504,6 @@ def load_config(path: str | Path) -> Config:
         exchange_audit_turnover_max_fraction=float(
             exchange_audit_raw.get("turnover_max_fraction", 0.15)
         ),
-        negative_evidence_ttl_days=int(incremental_raw.get("negative_evidence_ttl_days", 7)),
         deep_reconciliation_dow=int(incremental_raw.get("deep_reconciliation_dow", 6)),
         slo_unreachable_sources=tuple(
             str(value).strip()
@@ -1679,8 +1666,6 @@ def validate_config(cfg: Config) -> list[str]:
         errors.append("orchestrator.batch_stall_seconds must be >= 0")
     if not 0 <= cfg.deep_reconciliation_dow <= 7:
         errors.append("[incremental].deep_reconciliation_dow must be 0-7 (0 disables tiering)")
-    if cfg.negative_evidence_ttl_days < 0:
-        errors.append("[incremental].negative_evidence_ttl_days must be >= 0")
     if cfg.bj_history_lookback_days < 1:
         errors.append("[sources.sina_bars].reconciliation_lookback_days must be >= 1")
     if cfg.ingest_universe not in INGEST_UNIVERSES:
@@ -1720,11 +1705,11 @@ def validate_config(cfg: Config) -> list[str]:
 
     known_sources: set[str] = set()
     for ds_spec in DATASETS.values():
-        known_sources.add(ds_spec.primary_source)
-        if ds_spec.backup_source:
-            known_sources.add(ds_spec.backup_source)
-        if ds_spec.backfill_source:
-            known_sources.add(ds_spec.backfill_source)
+        known_sources.add(ds_spec.sources.primary_source)
+        if ds_spec.sources.backup_source:
+            known_sources.add(ds_spec.sources.backup_source)
+        if ds_spec.sources.backfill_source:
+            known_sources.add(ds_spec.sources.backfill_source)
 
     seen_failover_names: set[str] = set()
     for spec in cfg.failover_datasets:

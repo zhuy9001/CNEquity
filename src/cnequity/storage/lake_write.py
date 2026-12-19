@@ -28,12 +28,14 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import json
 import os
 import re
 import shutil
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -42,15 +44,17 @@ from cnequity.config.resources import resources_for
 from cnequity.domain.datasets import DATASETS
 from cnequity.meta_layout import LAKE_DIR, lake_dir
 from cnequity.storage.catalog_bridge import (
-    _partition_key_column,
     _partition_predicate,
-    _table_keys_unique,
-    files_have_duplicate_keys,
     lake_root,
 )
 from cnequity.storage.locator import layer_name
 from cnequity.storage.parquet import emit_partition, merge_group_keys
-from cnequity.storage.revisions import DatasetRevision, RevisionFile, RevisionStore, sha256_file
+from cnequity.storage.revisions import (
+    STORAGE_CATALOG,
+    DatasetRevision,
+    RevisionFile,
+    RevisionStore,
+)
 from equitylake_core.catalog import (
     ALIAS,
     CATALOG_FILE,
@@ -60,24 +64,22 @@ from equitylake_core.catalog import (
     catalog_needs_initialization,
     files_literal,
     quote_identifier,
-    quote_literal,
 )
 from equitylake_core.catalog_cache import reading
+from equitylake_core.lake import InputChanged, PartitionFiles
+from equitylake_core.lake import Lake as CoreLake
+from equitylake_core.lake import LakeWrite as CoreWrite
 from equitylake_core.lock import lake_mutation_lock, lake_read
 from equitylake_core.records import (
     READS_TABLE,
     current_revision_id,
     current_revision_ids,
-    keys_unique,
     prepare_record_tables,
-    receipt_columns,
-    set_current,
 )
 from equitylake_core.write import (
     Write,
     WriteRejected,
     digest_algorithm,
-    files_digest,
     rows_digest,
 )
 
@@ -117,14 +119,6 @@ def _place(source: Path, target: Path) -> None:
         os.link(source, target)
     except OSError:
         shutil.copy2(source, target)
-
-
-class InputChanged(WriteRejected):
-    """A dataset the write read, or publishes, was published by another write meanwhile."""
-
-    def __init__(self, dataset: str, since: str = "this one read it"):
-        super().__init__(f"{dataset} was published by another write since {since}; run it again")
-        self.dataset = dataset
 
 
 class PlanScope:
@@ -226,6 +220,11 @@ class Checkout:
         self._types: dict[str, str] | None = None
         # False: not looked at yet.
         self._folders: dict[str, list[str]] | None | bool = False
+        # The files of each partition folder, and the files merged by
+        # compaction with the range of the partition column in each.
+        self._merged: tuple[dict[str, list[str]], list[tuple[str, date, date]]] | None | bool = (
+            False
+        )
         self.base_revision = _catalog_revision(write.catalog, dataset)
 
     def _target(self, label: str) -> Path:
@@ -255,9 +254,13 @@ class Checkout:
         from equitylake_core.partitions import parse_partition, partition_value
 
         catalog = self._write.catalog
+        folders: dict[str, list[str]] | None = {}
+        if not catalog.has_table(self.dataset):
+            # A dataset the lake never wrote has no files, all of them in place.
+            self._folders = folders
+            return folders
         table = catalog.table_dir(self.dataset)
         granularity = granularity_for_dataset(self.dataset)
-        folders: dict[str, list[str]] | None = {}
         for (path,) in catalog.execute(
             f"SELECT data_file FROM ducklake_list_files('{ALIAS}', ?)", [self.dataset]
         ).fetchall():
@@ -285,6 +288,9 @@ class Checkout:
         folders = self._by_folder()
         if folders is not None:
             return sorted(folders.get(label.partition("=")[2] if label else "", []))
+        found = self._merged_layout(label)
+        if found is not None:
+            return found
         where = self.where(label)
         scope = f" WHERE {where}" if where else ""
         return sorted(
@@ -293,6 +299,57 @@ class Checkout:
                 f"SELECT DISTINCT {FILENAME} FROM {quote_identifier(self.dataset)}{scope}"
             ).fetchall()
         )
+
+    def _merged_layout(self, label: str) -> list[str] | None:
+        """*label*'s files when the only files outside a partition folder are merged ones.
+
+        The folder's files, and each merged file whose range of the partition
+        column reaches into the partition's period: a merged file holds whole
+        partitions, so this needs the catalog's file list, not its rows.
+        ``None`` for any other layout.
+        """
+        from cnequity.domain.datasets import granularity_for_dataset
+        from cnequity.storage.compaction import MERGED_FOLDER, MERGED_PREFIX
+        from cnequity.storage.published import _as_date
+        from equitylake_core.partitions import parse_partition, partition_value
+
+        granularity = granularity_for_dataset(self.dataset)
+        folder = label.partition("=")[2]
+        period = parse_partition(folder) if folder else None
+        if period is None:
+            return None
+        if self._merged is False:
+            self._merged = None
+            catalog = self._write.catalog
+            table = catalog.table_dir(self.dataset)
+            column = self.spec.partition_col
+            folders: dict[str, list[str]] = {}
+            merged: list[tuple[str, date, date]] = []
+            for item in catalog.file_stats(self.dataset, column) or []:
+                path = Path(item.path)
+                if path.parent == table / MERGED_FOLDER and path.name.startswith(MERGED_PREFIX):
+                    low = _as_date(item.low, upper=False)
+                    high = _as_date(item.high, upper=True)
+                    if low is None or high is None:
+                        break
+                    merged.append((item.path, low, high))
+                    continue
+                # A folder of another granularity (a dataset being repartitioned) is not laid out.
+                found = parse_partition(path.parent.name)
+                if (
+                    found is None
+                    or partition_value(found.start, granularity) != path.parent.name
+                    or not self._laid_out(item.path, f"{column}={path.parent.name}")
+                ):
+                    break
+                folders.setdefault(path.parent.name, []).append(item.path)
+            else:
+                self._merged = (folders, merged)
+        if not isinstance(self._merged, tuple):
+            return None
+        folders, merged = self._merged
+        held = [path for path, low, high in merged if low <= period.end and high >= period.start]
+        return sorted(held + folders.get(folder, []))
 
     def _touch(self, label: str) -> list[str]:
         if label not in self._files:
@@ -591,8 +648,8 @@ class LakeWrite:
             )
             self._resources = resources.pop_all()
         self._checkouts: dict[str, Checkout] = {}
-        # Files placed in the lake for a rehearsal on a copy of its catalog.
-        self._rehearsed: list[Path] = []
+        # Core writes that rehearsed on a copy of the catalog: open while the copy is read.
+        self._rehearsals: list[CoreWrite] = []
         self._checks: list[tuple[str, Callable[[Catalog], str | None]]] = []
         self._scope = _SCOPE.get()
         #: Revisions of datasets the write read but does not publish, checked at commit.
@@ -620,9 +677,8 @@ class LakeWrite:
         self.close(keep=exc_type is not None)
 
     def _drop_rehearsed(self) -> None:
-        for path in self._rehearsed:
-            path.unlink(missing_ok=True)
-        self._rehearsed.clear()
+        while self._rehearsals:
+            self._rehearsals.pop().close()
 
     def close(self, *, keep: bool = False) -> Path | None:
         """Release the catalog and the checkout; *keep* moves it aside for inspection."""
@@ -705,15 +761,10 @@ class LakeWrite:
         changes = self._changes(datasets)
         if not changes:
             return {}
-        root = lake_root(self.config)
+        self._drop_rehearsed()
         with lake_mutation_lock(lake_dir(self.config.meta_root), blocking=True):
-            with Catalog(
-                root, **resources_for(self.config, "write").options(scratch=root / "tmp")
-            ) as catalog:
-                prepare_record_tables(catalog)
-                return self._commit(
-                    catalog, self.store, changes, datasets, message, advance=True, record=record
-                )
+            with _core_lake(self.config).write(self.run_id) as write:
+                return self._commit(write, changes, datasets, message, record=record)
 
     def rehearse(
         self, config, datasets: dict[str, DatasetPublish], *, message: str | None = None
@@ -729,12 +780,12 @@ class LakeWrite:
         changes = self._changes(datasets)
         if not changes:
             return {}
-        store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        root = lake_root(config)
-        with Catalog(
-            root, **resources_for(config, "write").options(scratch=root / "tmp")
-        ) as catalog:
-            return self._commit(catalog, store, changes, datasets, message, advance=False)
+        self._drop_rehearsed()
+        # Kept open: the files it placed for the clone go when it closes, at
+        # the next publish or when this write ends.
+        write = _core_lake(self.config).write(self.run_id)
+        self._rehearsals.append(write)
+        return self._commit(write, changes, datasets, message, into=_core_lake(config))
 
     def _changes(self, datasets) -> dict[str, dict[str, list[Path]]]:
         changes: dict[str, dict[str, list[Path]]] = {}
@@ -748,139 +799,107 @@ class LakeWrite:
 
     def _commit(
         self,
-        catalog: Catalog,
-        store: RevisionStore,
+        write: CoreWrite,
         changes: dict[str, dict[str, list[Path]]],
         datasets: dict[str, DatasetPublish],
         message: str | None,
         *,
-        advance: bool,
         record: Callable[[Write], None] | None = None,
+        into=None,
     ) -> dict[str, DatasetRevision]:
+        """Hand each changed partition to the core writer and commit them as one snapshot."""
+        advance = into is None
+        for dataset, revision_id in self._expected.items() if advance else ():
+            write.expect(dataset, revision_id)
+        if self._scope is not None:
+            # What the scope's readers saw must still be there.
+            for dataset in changes:
+                write.expect(dataset, self._scope.revisions.get(dataset))
+        for name, check in self._checks:
+            write.check(name, check)
+        records = self.store._catalog_records()
         for dataset in changes:
             checkout = self._checkouts[dataset]
-            if _catalog_revision(catalog, dataset) != checkout.base_revision:
-                raise InputChanged(dataset, "checkout")
-        for dataset, revision_id in self._expected.items() if advance else ():
-            if (store.current_pointer(dataset) or {}).get("revision_id") != revision_id:
-                raise InputChanged(dataset)
-        if self._scope is not None:
-            self._scope.check(catalog, changes)
-        self._drop_rehearsed()
-        swaps = {dataset: self._checkouts[dataset].swaps() for dataset in changes}
-        receipts = {
-            dataset: self._prepare(
-                store, dataset, changes[dataset], swaps[dataset], datasets[dataset]
+            publish = datasets[dataset]
+            identity = dict(publish.identity) if publish.identity is not None else None
+            metadata = {**dict(publish.metadata or {}), "storage": STORAGE_CATALOG}
+            previous = None if records is None else records.current.get(dataset)
+            carried = previous.metadata if previous is not None else {}
+            for key in DATASETS[dataset].carried_receipt_metadata:
+                if key not in metadata and key in carried:
+                    metadata[key] = carried[key]
+            write.swap_partitions(
+                dataset,
+                [
+                    PartitionFiles(
+                        swap.label,
+                        checkout.where(swap.label),
+                        swap.label.partition("=")[2],
+                        swap.add,
+                        swap.remove,
+                        swap.keep,
+                    )
+                    for swap in checkout.swaps()
+                ],
+                base=checkout.base_revision,
+                files_root=checkout.root,
+                partition_column=DATASETS[dataset].partition_col or None,
+                metadata=metadata,
+                identity=identity,
+                unpartition=checkout.has_foreign_files(),
+                name=lambda source: lake_file_name(source.name),
+                schema_version=publish.schema_version,
+                contract_fingerprint=publish.contract_fingerprint,
             )
-            for dataset in changes
+        if record is not None:
+            write.on_commit(record)
+        result = write.commit(message=message or f"run {self.run_id}", into=into)
+        receipts = {
+            dataset: self._receipt(row)
+            for dataset, row in (result.revisions if result else {}).items()
         }
-        with Write(catalog) as write:
-            holding: dict[str, list[str]] = {}
-            for dataset, found in swaps.items():
-                add, remove, holding[dataset] = self._place_files(write, dataset, found)
-                write.swap(dataset, add=add, remove=remove)
-            for name, check in self._checks:
-                write.check(name, check)
-            for dataset, receipt in receipts.items():
-                where = " OR ".join(
-                    f"({clause})"
-                    for label in changes[dataset]
-                    if (clause := self._checkouts[dataset].where(label))
-                )
-                files = holding[dataset]
-                write.check(f"{dataset} sync state", _sync_recorder(dataset, receipt, where, files))
-                write.record(REVISIONS_TABLE, _revision_recorder(receipt, where, files))
-            # One snapshot holds the files, the sync state and the revision
-            # rows, and it is file-complete: a pinned read needs nothing more.
-            if record is not None:
-                record(write)
-            write.commit(message=message or f"run {self.run_id}")
-        if catalog.borrows_data:
-            # Placed in the lake's own data directory for a copy of its catalog:
-            # they belong to no snapshot of the lake, and go when the copy does.
-            self._rehearsed.extend(write.placed)
         if advance and self._scope is not None:
             for dataset, receipt in receipts.items():
                 self._scope.revisions[dataset] = receipt.revision_id
         return receipts
 
-    def _place_files(
-        self, write: Write, dataset: str, swaps: list[PartitionSwap]
-    ) -> tuple[list[Path], list[str], list[str]]:
-        """Put each partition's new files in *catalog*'s lake.
-
-        Returns the files placed, the lake files to drop, and every file that
-        holds a changed partition once both are done.
-        """
-        catalog = write.catalog
-        checkout = self._checkouts[dataset]
-        ours, theirs = self.catalog.data_root, catalog.data_root
-        add: list[Path] = []
-        remove: list[str] = []
-        holding: list[str] = []
-        if checkout.has_foreign_files() and catalog.has_table(dataset):
-            # Registered files are refused by a table the catalog partitions itself.
-            catalog.unpartition(dataset)
-        for swap in swaps:
-            where = checkout.where(swap.label)
-            if where and swap.add:
-                listed = ", ".join(quote_literal(path.as_posix()) for path in swap.add)
-                outside = catalog.execute(
-                    f"SELECT count(*) FROM read_parquet([{listed}], union_by_name => true, "
-                    f"hive_partitioning => false) WHERE ({where}) IS NOT TRUE"
-                ).fetchone()[0]
-                if outside:
-                    raise WriteRejected(
-                        f"{dataset}: {outside} row(s) written to {swap.label} do not belong to it"
-                    )
-            directory = checkout.layout_dir(swap.label, catalog)
-            for source in swap.add:
-                target = directory / lake_file_name(source.name)
-                conform_to = None if catalog.file_fits(dataset, source) else dataset
-                write.place(source, target, conform_to=conform_to)
-                add.append(target)
-                holding.append(target.as_posix())
-            # A copy of the lake's catalog reads the same files at the same place.
-            remove.extend(
-                (theirs / Path(path).relative_to(ours)).as_posix() for path in swap.remove
-            )
-            holding.extend((theirs / Path(path).relative_to(ours)).as_posix() for path in swap.keep)
-        return add, remove, holding
-
-    def _prepare(
-        self,
-        store: RevisionStore,
-        dataset: str,
-        changed: dict[str, list[Path]],
-        swaps: list[PartitionSwap],
-        publish: DatasetPublish,
-    ) -> DatasetRevision:
-        base = self._checkouts[dataset].root
-        # The files this revision wrote: a file a partition keeps is not hashed again.
-        records = tuple(
-            RevisionFile(
-                path=(Path(dataset) / path.relative_to(base)).as_posix(),
-                size_bytes=path.stat().st_size,
-                sha256=sha256_file(path),
-            )
-            for swap in swaps
-            for path in swap.add
+    def _receipt(self, row: dict) -> DatasetRevision:
+        """The receipt of one revision the core recorded."""
+        dataset, revision_id = row["dataset"], row["revision_id"]
+        return DatasetRevision(
+            dataset=dataset,
+            revision=int(row["revision"]),
+            revision_id=revision_id,
+            committed_at=row["committed_at"],
+            run_id=row["run_id"],
+            schema_version=int(row["schema_version"]),
+            contract_fingerprint=row["contract_fingerprint"],
+            content_digest=row["content_digest"],
+            changed_partitions=tuple(json.loads(row["changed_partitions"])),
+            files=tuple(
+                RevisionFile(path=f["path"], size_bytes=int(f["size_bytes"]), sha256=f["sha256"])
+                for f in row["files"]
+            ),
+            metadata=json.loads(row["metadata"]),
+            generation_path=self.store.generation_root(dataset, revision_id)
+            .relative_to(self.store.meta_root)
+            .as_posix(),
+            pointer_path=self.store.pointer_path(dataset)
+            .relative_to(self.store.meta_root)
+            .as_posix(),
         )
-        partitions = tuple(f"{dataset}/{label}" if label else dataset for label in changed)
-        removed = [f"{dataset}/{label}" for label, files in changed.items() if not files]
-        return store.next_catalog_revision(
-            dataset,
-            run_id=self.run_id,
-            files=records,
-            changed_partitions=partitions,
-            schema_version=publish.schema_version,
-            contract_fingerprint=publish.contract_fingerprint,
-            metadata={
-                **dict(publish.metadata or {}),
-                **({"removed_partitions": removed} if removed else {}),
-            },
-            identity=publish.identity,
-        )
+
+
+def _core_lake(config) -> CoreLake:
+    """The core's view of *config*'s lake, with the write resources the config gives it."""
+    from cnequity.domain.core_registry import core_registry
+
+    root = lake_root(config)
+    return CoreLake(
+        root,
+        core_registry(),
+        catalog_options=resources_for(config, "write").options(scratch=root / "tmp"),
+    )
 
 
 class _Reader:
@@ -891,24 +910,85 @@ class _Reader:
         self.root = root
 
 
-def published_layout(data_root: Path, dataset: str) -> dict[str, list[tuple[Path, str]]] | None:
-    """Each published partition of *dataset*: its lake files and the names its writers give them.
+def snapshot_layout(
+    data_root: Path, dataset: str, scratch: Path
+) -> dict[str, list[tuple[Path, str]]]:
+    """Each published partition of *dataset* as files a snapshot copies, under writers' names.
 
-    Lake files are never changed in place, so the list stays true until
-    retention removes a file. ``None`` when some file does not sit in its
-    partition's folder (written by the catalog itself), so the partition has
-    to be read by its rows instead; see :func:`export_tree`.
+    A partition laid out in its own folder is its lake files: they are never
+    changed in place, so the list stays true until retention removes one. The
+    rows of a merged file
+    (:mod:`cnequity.storage.compaction`), which holds whole partitions, are
+    written out under *scratch*, one read of the file for all its partitions.
+    Any other layout is exported partition by partition (:func:`export_tree`).
     """
+    from cnequity.domain.datasets import granularity_for_dataset
+    from cnequity.storage.compaction import MERGED_FOLDER, MERGED_PREFIX
+    from cnequity.storage.parquet import _partition_values
+
     with Catalog(Path(data_root) / LAKE_DIR, read_only=True) as catalog:
         checkout = Checkout(
             _Reader(catalog, Path(data_root)), dataset, root=Path(data_root) / dataset, link=False
         )
+        column = checkout.spec.partition_col
+        folders = checkout._by_folder()
         layout: dict[str, list[tuple[Path, str]]] = {}
-        for label in checkout.labels():
-            files = checkout._touch(label)
-            if not files or not all(checkout._laid_out(path, label) for path in files):
-                return None
-            layout[label] = [(Path(path), logical_name(path)) for path in files]
+        merged: list[str] = []
+        if folders is None and column and catalog.has_table(dataset):
+            table = catalog.table_dir(dataset)
+            folders = {}
+            for (path,) in catalog.execute(
+                f"SELECT data_file FROM ducklake_list_files('{ALIAS}', ?)", [dataset]
+            ).fetchall():
+                found = Path(path)
+                if found.parent == table / MERGED_FOLDER and found.name.startswith(MERGED_PREFIX):
+                    merged.append(path)
+                elif checkout._laid_out(path, f"{column}={found.parent.name}"):
+                    folders.setdefault(found.parent.name, []).append(path)
+                else:
+                    folders = None
+                    break
+        if folders is None:
+            export_tree(data_root, dataset, scratch)
+            for path in sorted(scratch.rglob("*.parquet")):
+                label = path.parent.relative_to(scratch).as_posix()
+                layout.setdefault("" if label == "." else label, []).append((path, path.name))
+            return layout
+        for folder, paths in folders.items():
+            label = f"{column}={folder}" if folder else ""
+            layout[label] = [(Path(path), logical_name(path)) for path in sorted(paths)]
+        if merged:
+            assert column  # merged files are found only in a partitioned dataset
+            schema = (
+                catalog.relation(f"SELECT * FROM {quote_identifier(dataset)} LIMIT 0").pl().schema
+            )
+            granularity = granularity_for_dataset(dataset)
+            for path in sorted(merged):
+                rows = pl.scan_parquet(
+                    path,
+                    schema=schema,
+                    hive_partitioning=False,
+                    missing_columns="insert",
+                    extra_columns="ignore",
+                ).collect()
+                values = _partition_values(rows, column, granularity)
+                for (value,), part in rows.with_columns(values.alias("_label")).group_by(
+                    "_label", maintain_order=True
+                ):
+                    label = f"{column}={value}"
+                    if label in layout:
+                        raise WriteRejected(f"{dataset}: {label} is in more than one merged file")
+                    target = scratch / label
+                    target.mkdir(parents=True)
+                    emit_partition(
+                        part.drop("_label"),
+                        dataset,
+                        affected=[],
+                        existing=[],
+                        read_dir=None,
+                        out_dir=target,
+                    )
+                    layout[label] = [(file, file.name) for file in sorted(target.glob("*.parquet"))]
         return layout
 
 
@@ -921,6 +1001,14 @@ def export_tree(data_root: Path, dataset: str, destination: Path) -> None:
         )
         for label in checkout.labels():
             checkout.partition(label)
+
+
+def declared_columns(dataset: str) -> dict[str, str]:
+    """*dataset*'s declared columns, name to SQL type; empty for one the registry lacks."""
+    from cnequity.domain.core_registry import core_registry
+
+    registry = core_registry()
+    return dict(registry[dataset].columns) if dataset in registry else {}
 
 
 def _declared_type(dataset: str, column: str) -> str:
@@ -951,51 +1039,6 @@ def staged_partitions(dataset: str, files: list[Path]) -> list[str]:
         values = _partition_values(frame, column, granularity_for_dataset(dataset))
         labels.update(f"{column}={value}" for value in values.unique().to_list())
     return sorted(labels)
-
-
-def _sync_recorder(dataset: str, receipt: DatasetRevision, where: str, files: list[str]):
-    """Record, inside the write, which revision the table holds and whether keys are unique.
-
-    *files* hold the changed partitions after the write. They are read as
-    files: the catalog would plan each query over every file of the table.
-    """
-
-    def record(catalog: Catalog) -> None:
-        was_unique = keys_unique(catalog, dataset)
-        if was_unique and (not where or _partition_key_column(catalog, dataset)):
-            # Other partitions cannot hold these keys: check the changed ones only.
-            unique = not files_have_duplicate_keys(catalog, dataset, files)
-        else:
-            unique = _table_keys_unique(catalog, dataset)
-        set_current(catalog, dataset, receipt.revision_id, unique)
-        return None
-
-    return record
-
-
-def _revision_recorder(receipt: DatasetRevision, where: str, files: list[str]):
-    """The ``_revisions`` row of *receipt*, built inside the write that publishes it.
-
-    The row records a digest of the published rows of the changed partitions
-    (the whole table when it has none), computed from *files*, the data files
-    that hold them after the write. :func:`verify_revisions` computes it
-    again through the catalog at the revision's snapshot: the two agree only
-    if the catalog serves exactly the rows that were published.
-    """
-
-    def row(catalog: Catalog) -> dict[str, object]:
-        digest = files_digest(catalog, receipt.dataset, files)
-        return {
-            **_revision_row(receipt),
-            # Set by the sync recorder earlier in the same transaction.
-            "unique_keys": bool(keys_unique(catalog, receipt.dataset)),
-            "rows": digest.rows,
-            "rows_digest": digest.digest,
-            "digest_algorithm": digest.algorithm,
-            "digest_where": where,
-        }
-
-    return row
 
 
 @dataclass(frozen=True)
@@ -1055,14 +1098,6 @@ def verify_revisions(catalog: Catalog, dataset: str | None = None) -> list[Revis
     return checks
 
 
-def _revision_row(receipt: DatasetRevision) -> dict[str, object]:
-    return {
-        "dataset": receipt.dataset,
-        "revision_id": receipt.revision_id,
-        **receipt_columns(receipt.to_dict()),
-    }
-
-
 def _catalog_revision(catalog: Catalog, dataset: str) -> str | None:
     return current_revision_id(catalog, dataset)
 
@@ -1074,7 +1109,7 @@ def publish_frames(config, frames: dict[str, pl.DataFrame], *, run_id: str, mess
     lakes and one-off moves that have no staging run: the demo and sample
     lakes, and the ``legacy-datasets`` migration.
     """
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
     from cnequity.domain.datasets import granularity_for_dataset
     from cnequity.storage import revision_records
     from cnequity.storage.parquet import _partition_values
@@ -1085,7 +1120,7 @@ def publish_frames(config, frames: dict[str, pl.DataFrame], *, run_id: str, mess
             column = DATASETS[dataset].partition_col
             contract = dataset_contract(dataset)
             publishes[dataset] = DatasetPublish(
-                int(contract["schema_version"]), contract_fingerprint(contract)
+                int(contract["schema_version"]), data_contract_fingerprint(dataset)
             )
             checkout = write.checkout(dataset)
             if column is None:

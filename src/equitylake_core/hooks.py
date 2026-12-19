@@ -14,6 +14,19 @@ import contextlib
 from collections.abc import Callable
 from typing import Any
 
+__all__ = [
+    "holder_activity",
+    "install",
+    "record_route",
+    "redact",
+    "run_busy",
+    "source_family",
+    "status_command",
+    "step_scope",
+    "upgrade_command",
+    "wait_scope",
+]
+
 
 def _no_scope(*_args: Any, **_kwargs: Any) -> contextlib.AbstractContextManager:
     return contextlib.nullcontext()
@@ -33,6 +46,10 @@ record_route: Callable[[str, str], None] = lambda source, event: None  # noqa: E
 source_family: Callable[[str], str] = lambda source: str(source).strip().lower()  # noqa: E731
 #: The command that upgrades a lake, named when a write is refused for want of one.
 upgrade_command: Callable[[], str] = lambda: "the market's upgrade command"  # noqa: E731
+#: ``run_busy(name)``: why a named run lock is taken, or None for the plain message.
+run_busy: Callable[[str], str | None] = lambda name: None  # noqa: E731
+#: The command that shows what a run is doing, named when a lock wait gives up.
+status_command: Callable[[], str] = lambda: "the market's status command"  # noqa: E731
 
 _NAMES = frozenset(
     {
@@ -43,6 +60,8 @@ _NAMES = frozenset(
         "record_route",
         "source_family",
         "upgrade_command",
+        "run_busy",
+        "status_command",
     }
 )
 

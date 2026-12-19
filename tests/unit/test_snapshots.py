@@ -50,7 +50,7 @@ def _lake_file(cfg: Config) -> Path:
 
 
 def test_snapshot_create_verify_and_restore(tmp_path):
-    from cnequity.storage.migrations import owed
+    from cnequity.storage.migrations import _parse, owed, package_version
 
     cfg = Config(data_root=tmp_path / "lake")
     _write_bars(cfg)
@@ -76,7 +76,9 @@ def test_snapshot_create_verify_and_restore(tmp_path):
     assert covered_through(restored_cfg, "daily_bars") == covered_through(cfg, "daily_bars")
     # A lake on its catalog that owes nothing.
     assert json.loads((restored / "meta" / "storage.json").read_text())["publish"] == "catalog"
-    assert owed(restored_cfg) == []
+    # Only a migration of the release still in development, whose version
+    # this build does not carry yet.
+    assert all(_parse(m.introduced_in) > _parse(package_version()) for m in owed(restored_cfg))
 
 
 def test_a_restored_lake_keeps_each_revision_and_reads_it_pinned(tmp_path):
@@ -284,7 +286,7 @@ def test_snapshot_verify_rejects_contract_and_fake_watermark_edits(tmp_path):
     manifest_path = store.path("semantic") / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    manifest["contract_fingerprint"] = "forged-global-contract"
+    manifest["contract_fingerprint"] = ""
     manifest["dataset_states"]["daily_bars"]["last_success_trade_date"] = "2099-01-01"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -317,6 +319,53 @@ def test_snapshot_verify_rejects_dataset_contract_and_revision_tampering(tmp_pat
     del manifest["revisions"]
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     assert "revisions" in store.verify("revision-semantic").mismatched
+
+
+def _as_if_taken_by(store: SnapshotStore, name: str, *, schema_version: int) -> None:
+    """Rewrite *name*'s contract record as another release would have written it."""
+    manifest_path = store.path(name) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["contract_fingerprint"] = "a" * 64
+    manifest["contracts"]["daily_bars"] = {
+        "schema_version": schema_version,
+        "fingerprint": "b" * 64,
+    }
+    manifest["contract_fingerprints"]["daily_bars"] = "b" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_a_snapshot_from_an_older_release_verifies_exports_and_restores(tmp_path):
+    from cnequity.domain.contracts import dataset_contract
+
+    cfg = Config(data_root=tmp_path / "lake")
+    _write_bars(cfg)
+    store = SnapshotStore(cfg, tmp_path / "snapshots")
+    store.create("older", ["daily_bars"])
+    _as_if_taken_by(
+        store, "older", schema_version=dataset_contract("daily_bars")["schema_version"] - 1
+    )
+
+    assert store.verify("older").passed
+    assert store.export_archive("older", tmp_path / "older.tar").is_file()
+    restored = store.restore("older", tmp_path / "restored")
+    assert _load(replace(cfg, data_root=restored))["close"].to_list() == [10.0]
+
+
+def test_a_snapshot_from_a_newer_release_verifies_but_does_not_restore(tmp_path):
+    from cnequity.domain.contracts import dataset_contract
+
+    cfg = Config(data_root=tmp_path / "lake")
+    _write_bars(cfg)
+    store = SnapshotStore(cfg, tmp_path / "snapshots")
+    store.create("newer", ["daily_bars"])
+    _as_if_taken_by(
+        store, "newer", schema_version=dataset_contract("daily_bars")["schema_version"] + 1
+    )
+
+    assert store.verify("newer").passed
+    with pytest.raises(ValueError, match="newer cnequity.*daily_bars"):
+        store.restore("newer", tmp_path / "restored")
+    assert not (tmp_path / "restored").exists()
 
 
 def test_a_snapshot_takes_the_revision_from_the_catalog_not_a_stale_state_copy(tmp_path):

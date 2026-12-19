@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
@@ -15,7 +16,9 @@ from cnequity.config import Config, load_config
 from cnequity.domain.canonical import (
     authoritative_rows_only,
     dedupe_by_primary_key,
+    pit_canonical_rows,
 )
+from cnequity.domain.core_registry import core_spec
 from cnequity.domain.datasets import (
     DATASETS,
     DERIVE_COMMAND_DATASETS,
@@ -44,8 +47,10 @@ from cnequity.query.parquet_scan import (
     scan_published,
 )
 from cnequity.storage.read_context import ReadContext
+from equitylake_core import adjust as core_adjust
 from equitylake_core.catalog import pinned_snapshots
 from equitylake_core.market import AdjustmentUnavailable, Read, Scope
+from equitylake_core.read import latest as core_latest
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +68,6 @@ DATE_COLUMNS: dict[str, str] = {
     name: spec.query_date_col for name, spec in DATASETS.items() if spec.query_date_col is not None
 }
 PIT_DATASETS = pit_dataset_names()
-# Columns an adjustment factor multiplies. `price` is here for trade_ticks,
-# which has no OHLC — without it the dataset would be in ADJUSTABLE_DATASETS
-# and `load(adjust="hfq")` would return no adj_ columns at all, silently.
-PRICE_COLS = ("open", "high", "low", "close", "price")
 # Datasets carrying per-share prices that adj_factors can adjust. Intraday
 # datasets come from the registry so a new frequency is adjustable the day it
 # is registered. Index levels are not per-share prices and must never be
@@ -76,8 +77,8 @@ PRICE_COLS = ("open", "high", "low", "close", "price")
 # (see its DatasetSpec), but its prices still cross ex-dividend dates and a
 # comparison spanning one would otherwise see a gap that is not a price move.
 # The stored 15m/30m/60m resamples are unadjusted per-share prices too.
-#: Datasets ``adjust=`` applies to (``DatasetSpec.adjustable``).
-ADJUSTABLE_DATASETS = frozenset(name for name, spec in DATASETS.items() if spec.adjustable)
+#: Datasets ``adjust=`` applies to (``ReadRules.adjustable``).
+ADJUSTABLE_DATASETS = frozenset(name for name, spec in DATASETS.items() if spec.read.adjustable)
 
 
 class ReaderError(ValueError):
@@ -163,9 +164,15 @@ def _parse_date(value: str | date | None) -> date | None:
 
 def resolve_config(
     *,
-    config: Config | None = None,
+    config: Config | str | Path | None = None,
     data_root: str | Path | None = None,
 ) -> Config:
+    if isinstance(config, (str, os.PathLike)):
+        # The path `--config` takes, as the configuration guide promises for `config=`.
+        path = Path(config).expanduser()
+        if not path.is_file():
+            raise ReaderError(f"config not found: {path}")
+        return load_config(path)
     if config is not None:
         return config
     if data_root is not None:
@@ -272,7 +279,7 @@ def _catalog_coverage_bounds(config: Config, dataset: str) -> tuple[date | None,
     if parts and spec.query_date_col != spec.partition_col and not root_files:
         return parts[0].start, parts[-1].end
     if parts and all(part.start == part.end for part in parts) and not root_files:
-        if not spec.coverage_traded_only:
+        if not spec.read.coverage_traded_only:
             return parts[0].start, parts[-1].end
         # An empty or all-zero day must not extend coverage, but the days in
         # between are not needed to name the two endpoints.
@@ -302,7 +309,7 @@ def _catalog_coverage_bounds(config: Config, dataset: str) -> tuple[date | None,
             dataset,
             partition_col=spec.partition_col,
             hive=day_hive,
-            traded_only=spec.coverage_traded_only,
+            traded_only=spec.read.coverage_traded_only,
         )
         if date_col not in lf.collect_schema().names():
             return None, None
@@ -316,7 +323,7 @@ def _catalog_coverage_bounds(config: Config, dataset: str) -> tuple[date | None,
         )
     except FileNotFoundError:
         return None, None
-    if spec.coverage_end_contiguous and bounds[1] is not None:
+    if spec.read.coverage_end_contiguous and bounds[1] is not None:
         from cnequity.quality.verify import last_contiguous_dense_date
 
         safe_end = last_contiguous_dense_date(config, spec)
@@ -481,7 +488,7 @@ def _apply_pit_date_range(
         return df
     dtype = df.schema[column]
     if dtype == pl.String:
-        if not DATASETS[dataset].quarter_label_dates:
+        if not DATASETS[dataset].read.quarter_label_dates:
             raise ReaderError(
                 f"{dataset}: start/end cannot filter non-temporal date column {column!r}"
             )
@@ -531,37 +538,6 @@ def _apply_symbol_filter(df: pl.DataFrame, symbols: list[str] | None) -> pl.Data
     return df.filter(pl.col("symbol").is_in(symbols))
 
 
-def _hfq_anchor_factors(
-    factors: pl.DataFrame,
-    bars: pl.DataFrame,
-    end: date | None,
-) -> pl.DataFrame:
-    """Per-symbol latest factor not later than the qfq anchor bar.
-
-    A factor gap on the last bar must make only that bar inexact. Requiring an
-    exact factor on the latest bar made the anchor null for the whole symbol,
-    which silently returned earlier rows at raw prices too.
-    """
-    if end is not None:
-        anchor_bars = bars.filter(pl.col("trade_date") <= end)
-        anchor_factors = factors.filter(pl.col("trade_date") <= end)
-    else:
-        anchor_bars = bars
-        anchor_factors = factors
-
-    bar_anchors = anchor_bars.group_by("symbol").agg(
-        pl.col("trade_date").max().alias("anchor_date")
-    )
-    return (
-        anchor_factors.join(bar_anchors, on="symbol")
-        .filter(pl.col("trade_date") <= pl.col("anchor_date"))
-        .sort(["symbol", "trade_date"])
-        .group_by("symbol", maintain_order=True)
-        .last()
-        .select(["symbol", pl.col("factor").alias("hfq_anchor")])
-    )
-
-
 def _market_read(
     config: Config, read_context: ReadContext, selection: RevisionSelection | None
 ) -> Read:
@@ -605,6 +581,7 @@ def _market_read(
 
 
 def _apply_adjustment(
+    dataset: str,
     bars: pl.DataFrame,
     adjust: AdjustType,
     start: date | None,
@@ -613,55 +590,25 @@ def _apply_adjustment(
     *,
     strict_adj: bool = False,
 ) -> pl.DataFrame:
-    if bars.is_empty():
-        return bars
-    adjustment = market_adjustment()
     # Historical factor diagnostics are advisory and belong to the read
     # receipt (load_with_receipt, MCP, serve), not to every adjusted load.
+    spec = core_spec(dataset)
     try:
-        factors = adjustment.factors(bars, start, end, read)
-    except AdjustmentUnavailable as exc:
-        raise ReaderError(str(exc)) from None
-    if factors.is_empty():
-        out = bars.with_columns(
-            *[pl.col(c).alias(f"adj_{c}") for c in PRICE_COLS if c in bars.columns],
-            pl.lit(False).alias("adj_is_exact"),
+        return core_adjust.apply(
+            bars,
+            market_adjustment(),
+            adjust,
+            prices=spec.prices,
+            time=spec.time or "trade_date",
+            start=start,
+            end=end,
+            read=read,
+            strict=strict_adj,
         )
-        if strict_adj:
-            raise MissingAdjustmentError(
-                "adj_factors dataset is empty; cannot compute exact adjusted prices"
-            )
-        logger.warning("adj_factors missing; adj_is_exact=False for all rows")
-        return out
-
-    if adjust == "qfq":
-        anchors = _hfq_anchor_factors(factors, bars, end)
-        factors = factors.join(anchors, on="symbol", how="left")
-        factors = factors.with_columns(
-            (pl.col("factor") / pl.col("hfq_anchor")).alias("factor")
-        ).drop("hfq_anchor")
-    elif adjust not in ("hfq", "total_return"):
-        raise ReaderError(f"unsupported adjust type {adjust!r}")
-
-    joined = bars.join(
-        factors.with_columns(pl.col("trade_date").cast(bars.schema["trade_date"])),
-        on=["symbol", "trade_date"],
-        how="left",
-    )
-    if adjust == "total_return":
-        joined = adjustment.reinvested(joined, start, end, read)
-    joined = joined.with_columns(pl.col("factor").is_not_null().alias("adj_is_exact"))
-    inexact = joined.filter(~pl.col("adj_is_exact")).height
-    if inexact:
-        msg = f"{inexact} bar row(s) missing adj_factors for adjust={adjust!r}"
-        if strict_adj:
-            raise MissingAdjustmentError(msg)
-        logger.warning("%s; using factor=1.0 with adj_is_exact=False", msg)
-    joined = joined.with_columns(pl.col("factor").fill_null(1.0))
-    adj_exprs = [
-        (pl.col(c) * pl.col("factor")).alias(f"adj_{c}") for c in PRICE_COLS if c in joined.columns
-    ]
-    return joined.with_columns(adj_exprs).drop("factor")
+    except core_adjust.AdjustmentMissing as exc:
+        raise MissingAdjustmentError(str(exc)) from None
+    except (AdjustmentUnavailable, ValueError) as exc:
+        raise ReaderError(str(exc)) from None
 
 
 def _apply_pit_filters(
@@ -686,20 +633,21 @@ def _apply_pit_filters(
         df = df.filter(pl.col("item_code").is_in(items))
     if df.is_empty():
         return df
+    # Several sources' copies of one announced version are not vintages: keep
+    # the one the dataset's canonical rule picks among the rows visible on
+    # as_of (evidence class, then the later observation, then source priority).
+    df = pit_canonical_rows(df, dataset, history=all_vintages)
     if all_vintages or df.is_empty():
         return df
 
     # announce_date is in the PK, so a restated fact keeps both its original and
     # its revised row. Filtering alone would return every vintage announced on or
     # before as_of and silently double-count the fact; collapse to the one that
-    # was current on that date.
-    key = [c for c in PRIMARY_KEYS.get(dataset, []) if c != "announce_date"]
-    if not key or not all(c in df.columns for c in key):
+    # was current on that date: the latest announcement.
+    spec = core_spec(dataset)
+    if not spec.fact or not all(c in df.columns for c in spec.fact):
         return df
-    order = [column for column in ("announce_date", "observed_at", "fetched_at") if column in df]
-    if order:
-        df = df.sort(order)
-    return df.group_by(key, maintain_order=True).last()
+    return core_latest(df.lazy(), spec, "announce_date").collect()
 
 
 def read_dependencies(
@@ -717,8 +665,8 @@ def read_dependencies(
     """
     dependencies = {dataset}
     spec = DATASETS.get(dataset)
-    if spec is not None and spec.read_also is not None:
-        dependencies.add(spec.read_also.dataset)
+    if spec is not None and spec.read.read_also is not None:
+        dependencies.add(spec.read.read_also.dataset)
     if adjust and dataset in ADJUSTABLE_DATASETS:
         dependencies.update(market_adjustment().inputs(adjust))
     dependencies.update(
@@ -758,7 +706,7 @@ def load(
     strict_universe: bool = False,
     all_vintages: bool = False,
     pit_mode: PitMode | None = None,
-    config: Config | None = None,
+    config: Config | str | Path | None = None,
     data_root: str | Path | None = None,
     revision: RevisionSelection | None = None,
     revision_map: Mapping[str, RevisionRef] | None = None,
@@ -844,7 +792,8 @@ def load(
         for the requested scope. Use it for research reads; the default remains
         permissive for exploratory queries.
     config, data_root:
-        Lake location; when omitted, ``CNE_CONFIG``, then ``configs/cnequity.toml``
+        Lake location: a loaded ``Config`` or the path of a config file for
+        *config*, the lake folder for *data_root*. When omitted, ``CNE_CONFIG``, then ``configs/cnequity.toml``
         under the working directory, then the per-user config.
         Raises ``ReaderError`` if config or dataset parquet files are missing.
     revision:
@@ -869,15 +818,15 @@ def load(
             raise ReaderError(f"unsupported pit_mode {pit_mode!r}; use 'strict' or 'best_effort'")
 
         spec = DATASETS[dataset]
-        if scope is not None and not spec.universe_filter:
-            supported = ", ".join(n for n, s in DATASETS.items() if s.universe_filter)
+        if scope is not None and not spec.read.universe_filter:
+            supported = ", ".join(n for n, s in DATASETS.items() if s.read.universe_filter)
             raise ReaderError(
                 f"universe filter applies to {supported} only; it is not supported for {dataset}"
             )
-        if adjust and spec.adjust_refusal:
-            raise ReaderError(spec.adjust_refusal)
-        if adjust == "total_return" and not spec.total_return:
-            supported = ", ".join(n for n, s in DATASETS.items() if s.total_return)
+        if adjust and spec.read.adjust_refusal:
+            raise ReaderError(spec.read.adjust_refusal)
+        if adjust == "total_return" and not spec.read.total_return:
+            supported = ", ".join(n for n, s in DATASETS.items() if s.read.total_return)
             raise ReaderError(f"adjust='total_return' applies to {supported} only")
 
         start_d = _parse_date(start)
@@ -936,7 +885,7 @@ def load(
             sort_cols = [c for c in (*leading, *tie_break) if c in df.columns]
             return df.sort(sort_cols) if sort_cols else df
 
-        if (also := spec.read_also) is not None:
+        if (also := spec.read.read_also) is not None:
             frames: list[pl.DataFrame] = []
             if has_dataset(cfg, also.dataset, context=read_context):
                 other = _read_dataset(
@@ -969,8 +918,8 @@ def load(
         if scope is not None:
             read_scope_rules.verify(df, dataset, scope, LakeRead(cfg, read_context))
 
-        if spec.as_of_rows is not None and as_of_d is not None:
-            df = spec.as_of_rows(df, as_of_d)
+        if spec.read.as_of_rows is not None and as_of_d is not None:
+            df = spec.read.as_of_rows(df, as_of_d)
 
         # Intraday datasets join on (symbol, trade_date) like the daily bars do: a
         # corporate action applies to a whole session, so every bar in a day shares
@@ -979,6 +928,7 @@ def load(
         # written adjusted cannot be undone.
         if adjust and dataset in ADJUSTABLE_DATASETS:
             df = _apply_adjustment(
+                dataset,
                 df,
                 adjust,
                 start_d,
@@ -1157,7 +1107,7 @@ def list_datasets(
                 "date_col": spec.query_date_col,
                 "fetch_semantics": spec.fetch_semantics,
                 "history_mode": history_mode_for(spec),
-                "backfill_source": spec.backfill_source,
+                "backfill_source": spec.sources.backfill_source,
                 "pit_quality": spec.pit_quality,
                 "pit_storage_columns": list(PIT_STORAGE_COLUMNS) if spec.pit else [],
                 # None = unbounded. A number means the source itself serves only

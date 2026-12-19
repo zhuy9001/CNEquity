@@ -19,7 +19,7 @@ import tempfile
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -34,6 +34,7 @@ from cnequity.domain.market_time import SHANGHAI_TZ
 from cnequity.domain.symbols import filter_ingest_universe, is_subscription_placeholder
 from cnequity.domain.trading_status import independent_suspension_keys
 from cnequity.meta_layout import LAKE_DIR, lake_dir
+from cnequity.orchestrator.run_table import RUNS
 from cnequity.query.calendar import list_trading_dates
 from cnequity.sqlite_readonly import connect_readonly
 from cnequity.storage.catalog_bridge import lake_root
@@ -99,31 +100,20 @@ def coverage_of(spec: DatasetSpec, today: date, config=None) -> Coverage:
     snapshot no source can replay, since a day it missed cannot be had any
     more. What the source serves bounds all of them, and so does where this
     lake's history begins and ends (``[datasets.history_from]``,
-    ``history_until``). A spec that names its
-    ``cells`` overrides the rule.
+    ``history_until``). A spec that declares its ``coverage`` overrides the
+    rule; only the bounds are filled in.
     """
     start, end = spec.history_bounds(today, config)
-    if spec.cells == "latest" or (
-        spec.cells is None and history_mode_for(spec, config) == "snapshot_only"
-    ):
+    if spec.coverage is not None:
+        return replace(spec.coverage, start=start, end=end)
+    if history_mode_for(spec, config) == "snapshot_only":
         return Coverage("session", by="write", start=start, end=end)
-    shared = {
-        "start": start,
-        "end": end,
-        "entity": spec.cells_by,
-        "inputs": spec.derived_from,
-        "counts": spec.cells_count,
-        "settle": timedelta(days=spec.cells_settle_days),
-        "open_day": spec.cells_open_day,
-    }
-    if spec.cells is not None:
-        return Coverage(spec.cells, column=spec.query_date_col, **shared)
     by_date = spec.watermark or (spec.layer == "derived" and spec.query_date_col == "trade_date")
     if spec.partition_col is not None and by_date:
         grain = "day" if spec.session_scope == "calendar" else "session"
-        return Coverage(grain, column=spec.query_date_col, **shared)
+        return Coverage(grain, column=spec.query_date_col, start=start, end=end)
     if spec.partition_col is not None and spec.partition_granularity == "quarter":
-        return Coverage("quarter", column=spec.partition_col, labelled=True, **shared)
+        return Coverage("quarter", column=spec.partition_col, labelled=True, start=start, end=end)
     return Coverage("session", by="write", start=start, end=end)
 
 
@@ -292,7 +282,7 @@ def refreshes(manifest_path, *, run_id: str | None = None) -> dict[str, datetime
     try:
         rows = connection.execute(
             "SELECT d.dataset, max(COALESCE(r.finished_at, r.started_at)) "
-            "FROM dataset_results d JOIN ingestion_runs r USING (run_id) "
+            f"FROM dataset_results d JOIN {RUNS} r USING (run_id) "
             "WHERE d.stage = 'fetch' AND d.status IN ('success', 'degraded') "
             + ("AND d.run_id = ? " if run_id else "")
             + "GROUP BY d.dataset",
@@ -367,14 +357,18 @@ def _refresh_seeds(
     written = last_written(catalog)
     found: list[Seed] = []
     for name, at in sorted(asked.items()):
-        if name in published_set or name not in DATASETS or not refreshed(name):
+        if name not in DATASETS or not refreshed(name):
             continue
         coverage = coverage_of(DATASETS[name], at.date(), config)
         known = [written.get(name), *cov.attempted(catalog, name)["at"].to_list()]
         latest = max((moment for moment in known if moment is not None), default=None)
         if latest is None or at > latest:
             day = at.astimezone(MARKET_ZONE).date()
-            found.append(Seed(name, "refresh", (cov.label(coverage.grain, day),), at))
+            # A refresh that published answered with every row; one that found
+            # nothing new answered empty. Both are the day the source was last
+            # asked, which is what freshness reads (``last_answered``).
+            outcome = "complete" if name in published_set else "empty"
+            found.append(Seed(name, "refresh", (cov.label(coverage.grain, day),), at, outcome))
     return found
 
 

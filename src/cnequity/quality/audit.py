@@ -18,6 +18,7 @@ from cnequity.domain.datasets import PARTITION_COLS, curated_dataset_names, is_d
 from cnequity.domain.holidays_cn import session_expr
 from cnequity.i18n import N_
 from cnequity.progress import step_scope
+from cnequity.quality.adjustment_parity import adjustment_parity_findings
 from cnequity.quality.authority_checks import run_authority_checks
 from cnequity.quality.bar_finality import daily_bar_finality_findings
 from cnequity.quality.cross_checks import (
@@ -55,6 +56,7 @@ from cnequity.quality.derived_checks import industry_index_findings, market_brea
 from cnequity.quality.intraday_checks import minute_bars_findings
 from cnequity.quality.macro_checks import macro_staleness_findings
 from cnequity.quality.pit_checks import pit_announce_date_findings
+from cnequity.quality.raw_replay import raw_replay_findings
 from cnequity.quality.run_health import degraded_job_findings
 from cnequity.quality.source_diff import run_source_diffs
 from cnequity.quality.st_coverage import st_evidence_coverage_report
@@ -630,6 +632,12 @@ def _lake_findings(
         findings.extend(daily_bars_arbitration_findings(config))
     findings.extend(financial_statement_peer_findings(config))
     findings.extend(index_constituents_peer_findings(config))
+    if feeds("daily_bars", "adj_factors"):
+        # The SQL adjustment macros against load(), on a sample; about a second.
+        findings.extend(adjustment_parity_findings(config, trade_date))
+    if feeds("announcement_index", "margin_trading", "sector_members", "industry_members"):
+        # Re-parses the archived answers of recent days; reads no network.
+        findings.extend(raw_replay_findings(config, trade_date))
     findings.extend(
         corporate_action_classification_findings(
             config, trade_date - timedelta(days=ADJ_RECON_LOOKBACK_DAYS), trade_date

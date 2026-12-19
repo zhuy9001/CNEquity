@@ -44,8 +44,10 @@ from cnequity.domain.datasets import (
 )
 from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import _, current_language
+from cnequity.orchestrator.run_table import RUNS
 from cnequity.orchestrator.run_window import current_anchor
 from cnequity.quality.freshness import dataset_freshness
+from cnequity.services.readiness import latest as latest_readiness
 from cnequity.sqlite_readonly import connect_readonly
 from cnequity.storage.lake_version import lake_version
 from cnequity.storage.stats import (
@@ -675,6 +677,9 @@ class LakeView:
             "rows": sum(r["row_count"] or 0 for r in rows),
             "bytes": sum(r["bytes"] or 0 for r in rows),
             "findings_by_severity": findings.get("findings_by_severity", {}),
+            # The freshness and coverage gate `cne status --gate` and
+            # `cne check` last judged, with `judged_at`; None before the first.
+            "readiness": latest_readiness(self.config),
             "audit_trade_date": findings.get("trade_date"),
             # Operational health and research readiness are separate contracts:
             # a fresh lake can still be unsafe for a long all-A backtest. Keep
@@ -909,12 +914,12 @@ class LakeView:
                 command["op"] = "derive.run"
                 command["params"] = {"name": name}
             out.append(command)
-        elif spec.backfill_source or spec.fetch_semantics == "by_date":
+        elif spec.sources.backfill_source or spec.fetch_semantics == "by_date":
             why = (
                 _("dedicated history source: {backfill_source}").format(
-                    backfill_source=spec.backfill_source
+                    backfill_source=spec.sources.backfill_source
                 )
-                if spec.backfill_source
+                if spec.sources.backfill_source
                 else _("fill gaps by date")
             )
             command = {"cmd": f"cne backfill {name}", "why": why}
@@ -1176,14 +1181,14 @@ class LakeView:
             where = f" WHERE {status} IN ({','.join('?' * len(chosen))})"
             bound = (*status_params, *chosen)
         counted = self._manifest_rows(
-            f"SELECT COUNT(*) AS n FROM ingestion_runs{where}",
+            f"SELECT COUNT(*) AS n FROM {RUNS}{where}",
             bound,
         )
         total = int(counted[0]["n"]) if counted else 0
         runs = self._manifest_rows(
             f"""SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                       rows_read, rows_written, error_message, metadata_json
-               FROM ingestion_runs{where} ORDER BY started_at DESC LIMIT ? OFFSET ?""",
+               FROM {RUNS}{where} ORDER BY started_at DESC LIMIT ? OFFSET ?""",
             (*status_params, *bound, limit, offset),
         )
         return total, self._decorate_runs(runs), None
@@ -1203,7 +1208,7 @@ class LakeView:
             WITH dated AS (
                 SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                        rows_written, json_extract(metadata_json, '$.trade_date') AS trade_date
-                FROM ingestion_runs
+                FROM {RUNS}
                 WHERE job_name LIKE 'daily:%'
             ),
             attempts AS (
@@ -1267,7 +1272,7 @@ class LakeView:
             f"""
             WITH effective AS (
                 SELECT run_id, job_name, {status} AS status, started_at, metadata_json
-                FROM ingestion_runs
+                FROM {RUNS}
             ),
             scoped AS (
                 SELECT run_id, job_name, status, started_at, metadata_json,
@@ -1344,7 +1349,7 @@ class LakeView:
         rows = self._manifest_rows(
             """
             SELECT 1 AS ok FROM ingestion_batches b
-            JOIN ingestion_runs r ON r.run_id = b.run_id
+            JOIN runs r ON r.run_id = b.run_id
             WHERE b.dataset = ? AND b.status = 'success' AND r.started_at > ?
             LIMIT 1
             """,
@@ -1359,7 +1364,7 @@ class LakeView:
         rows = self._manifest_rows(
             f"""SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                       rows_read, rows_written, error_message, metadata_json
-               FROM ingestion_runs WHERE run_id IN ({",".join("?" * len(run_ids))})""",
+               FROM {RUNS} WHERE run_id IN ({",".join("?" * len(run_ids))})""",
             (*status_params, *run_ids),
         )
         by_id = {row["run_id"]: row for row in rows}
@@ -1442,7 +1447,7 @@ class LakeView:
         rows = self._manifest_rows(
             f"""SELECT run_id, job_name, {status} AS status, started_at, finished_at,
                       rows_read, rows_written, error_message, metadata_json
-               FROM ingestion_runs WHERE run_id = ?""",
+               FROM {RUNS} WHERE run_id = ?""",
             (*status_params, run_id),
         )
         if not rows:
@@ -1502,7 +1507,7 @@ class LakeView:
         )
         status, status_params = self._status_sql(self._orphaned_runs())
         state = self._manifest_rows(
-            f"SELECT {status} AS status FROM ingestion_runs WHERE run_id = ?",
+            f"SELECT {status} AS status FROM runs WHERE run_id = ?",
             (*status_params, run_id),
         )
         head = rows[0] if rows else {}
@@ -1552,8 +1557,8 @@ class LakeView:
             "layer": spec.layer,
             "partition_col": spec.partition_col,
             "max_staleness_days": spec.max_staleness_days,
-            "backfill_chunk_days": spec.backfill_chunk_days,
-            "backfill_chunk_symbols": getattr(spec, "backfill_chunk_symbols", None),
+            "backfill_chunk_days": spec.backfill.backfill_chunk_days,
+            "backfill_chunk_symbols": spec.backfill.backfill_chunk_symbols,
             # The source's own floor, not this lake's backlog: earlier windows
             # return nothing rather than less, and no backfill reaches past it.
             "earliest_available": spec.earliest_available(shanghai_today()),

@@ -227,6 +227,10 @@ def _load_catalog(name: str) -> dict:
 EFFECTS: dict[str, tuple[str, str]] = {
     "audit": ("条件", "读取湖、输出审计；启用外部对照时访问源"),
     "backfill": ("执行时", "补历史并写暂存与发布数据；--plan 仅读配置和状态"),
+    "sync": (
+        "执行时",
+        "日更（先续跑没完成的 init）、按数据集补到最新或回补窗口，写暂存与发布数据；--plan 仅读配置和状态",
+    ),
     "check": ("无", "读取状态、新鲜度、审计结果与统计；统计过期时重算，--full 重跑全湖审计"),
     "config create": ("无", "写一个继承内置默认值的个人配置；已存在时需 --force"),
     "config diff": ("无", "只读：报告配置相对内置默认值缺少的步骤和设置"),
@@ -251,14 +255,6 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "profile list": ("无", "列出内置范围"),
     "profile show": ("无", "显示内置范围"),
     "query": ("条件", "SQL 读湖；按需数据缓存未命中或刷新时取数"),
-    "repair corporate-action-gaps": (
-        "--apply 时",
-        "默认离线预览；--apply 按缺口查询 Baostock 与巨潮资讯，核验后发布新版本并保留旧版本",
-    ),
-    "repair status-traded": (
-        "无",
-        "默认只读预览；--apply 用已提交成交日线补缺失状态键，ST 保持未知，发布新版本并保留旧版本",
-    ),
     "import shfe-archive": (
         "无",
         "默认只读预览；--apply 校验本地上期所年度包后写入缺字段的日线行，不覆盖已有主键，保存原包证据",
@@ -307,10 +303,6 @@ EFFECTS: dict[str, tuple[str, str]] = {
         "仅 --refresh-sources 联网",
         "默认离线预览并保存计划；--apply 发布有证据支持的修正、保留旧版本和未解决提示，分批保存历史进度",
     ),
-    "repair stock-listing-dates": (
-        "仅 --refresh-sources 联网",
-        "默认离线回放 IPO 日历；--apply 补官方上市事件证实的股票上市日期，经修复门禁发布并保留旧版本",
-    ),
     "repair index-snapshots": (
         "仅 --refresh-sources 联网",
         "默认离线回放官方文件；--apply 按实际日期替换完整指数成分快照及真实权重，经修复门禁发布并保留旧版本",
@@ -327,10 +319,6 @@ EFFECTS: dict[str, tuple[str, str]] = {
         "仅 --refresh-sources 联网",
         "默认离线预览；联网采证会归档报表并更新缓存；--apply 保存基金竞价日线覆盖证明、结清对应欠账并刷新水位，不生成日线或停牌行",
     ),
-    "repair fund-volume": (
-        "仅 --refresh-sources 联网",
-        "默认离线预览；联网归档上交所行情服务的历史 K 线，金额冲突时复用或采集东财证据；--apply 核验后修复沪深场内基金成交量，经修复门禁发布并保留旧版",
-    ),
     "run clean": (
         "无",
         "先预览过期文件；交互终端分两次确认历史版本和已合并且不在使用中的 staging；正在使用的数据和 staging 不自动删除；定时和非交互只预览；显式 --reconcile-runs 可修改运行状态",
@@ -340,7 +328,7 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "run events": ("执行时", "事件取数并写湖"),
     "run maintain": (
         "执行时",
-        "日更后的维护：重试旧欠账、检查审计与新鲜度、探测源、应用湖目录保留策略、轮换元数据备份，并预览常规清理",
+        "日更后的维护：重试旧欠账、检查审计与新鲜度、探测源、应用湖目录保留策略、轮换元数据备份、备份已结束的原文采集日，并预览常规清理",
     ),
     "run retry": ("执行时", "重试失败范围并写湖"),
     "serve": (
@@ -370,7 +358,10 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "status": ("无", "读取运行状态与数据集覆盖"),
     "storage explain": ("无", "读取版本保留依据"),
     "storage hold": ("无", "增加对象保护，可用 --until 指定最后一天；保护期间自动清理不删除它"),
-    "storage release": ("无", "解除指定版本的手动保留；案例依赖保留不变"),
+    "storage release": (
+        "无",
+        "解除指定版本的手动保留（案例依赖保留不变）；`case/<编号>` 解除整个案例及其全部保留",
+    ),
     "storage import": ("无", "校验并登记已审核的保留与案例；只增加保护"),
     "storage inspect": ("无", "读取版本与保留原因"),
     "storage usage": (
@@ -386,6 +377,10 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "storage catalog-retention": (
         "无",
         "预演只读；--apply 让湖目录过期旧快照，并删除超过宽限期的文件",
+    ),
+    "storage compact": (
+        "无",
+        "预演只读；--apply 把已稳定分区的小文件合并成约 64 MB 的文件并发布为新版本，行不变",
     ),
     "storage export": (
         "无",
@@ -485,16 +480,16 @@ def render_dataset_catalog(lang: str = "zh") -> str:
         lines.extend([f"## {tier} {label}", "", _CATALOG_HEADER[lang], "|---|---|---|---|---|---|"])
         for name in names:
             spec = DATASETS[name]
-            source = spec.backfill_source
-            if spec.keyed_backfill_source:
-                source = f"{spec.keyed_backfill_source} (API key)"
-            limit = str(spec.history_floor_date or spec.keyed_backfill_floor or "—")
+            source = spec.sources.backfill_source
+            if spec.sources.keyed_backfill_source:
+                source = f"{spec.sources.keyed_backfill_source} (API key)"
+            limit = str(spec.history_floor_date or spec.sources.keyed_backfill_floor or "—")
             if spec.history_horizon_days is not None:
                 limit = f"{spec.history_horizon_days} {_SESSION_UNIT[lang]}"
             if spec.source_retired_date is not None:
                 limit = _RETIRED[lang].format(start=limit, end=spec.source_retired_date)
             lines.append(
-                f"| {name} | {spec.support} | {spec.primary_source} | "
+                f"| {name} | {spec.support} | {spec.sources.primary_source} | "
                 f"{history_mode_for(spec)} | {source or '—'} | {limit} |"
             )
         lines.append("")
@@ -545,6 +540,8 @@ SITE_URL = "https://rootsunc.github.io/CNEquity/"
 REPO_URL = "https://github.com/rootSunc/CNEquity"
 RAW_URL = "https://raw.githubusercontent.com/rootSunc/CNEquity/main/"
 _RELATIVE = re.compile(r'(\]\(|src=")(?!https?:|#|mailto:)([^)"\s]+)')
+# PyPI drops <picture>; keep its light <img> fallback.
+_PICTURE = re.compile(r"<picture>\s*(?:<source[^>]*>\s*)*(<img[^>]*>)\s*</picture>")
 
 
 def _absolute(target: str) -> str:
@@ -563,7 +560,7 @@ def _absolute(target: str) -> str:
 
 
 def render_pypi_readme() -> str:
-    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = _PICTURE.sub(r"\1", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
     body = _RELATIVE.sub(lambda m: m.group(1) + _absolute(m.group(2)), readme)
     return (
         "<!-- Generated from README.md by scripts/dev/sync_docs.py; edit README.md. -->\n\n" + body
@@ -693,7 +690,7 @@ def _catalog(lang: str = "zh") -> tuple[Path, str, list[str]]:
 
 
 def _cli_surface(lang: str = "zh") -> tuple[Path, str, list[str]]:
-    return REPO_ROOT / f"docs/{lang}/reference/cli-surface.md", render_cli_surface(lang), []
+    return REPO_ROOT / f"docs/{lang}/operations/cli-surface.md", render_cli_surface(lang), []
 
 
 def _pypi_readme() -> tuple[Path, str, list[str]]:

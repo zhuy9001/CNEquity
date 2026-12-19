@@ -13,13 +13,27 @@ import re
 from calendar import monthrange
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timezone, tzinfo
 from types import MappingProxyType
 from typing import Literal
 
 import polars as pl
 
 from equitylake_core.coverage import Coverage
+from equitylake_core.intervals import Interval
+
+__all__ = [
+    "CarriedEvidence",
+    "DatasetSpec",
+    "EvidenceRule",
+    "ExtraView",
+    "Lookup",
+    "Partition",
+    "ReadAlso",
+    "Registry",
+    "Rule",
+    "SpecError",
+]
 
 Partition = Literal["none", "year", "quarter", "month", "day"]
 
@@ -44,6 +58,31 @@ class Rule:
 
     name: str
     ok: str
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """A column of another dataset, found by equal values of ``on``.
+
+    Declares a row's availability when it is stored once, with the row it is
+    about, rather than on every row that depends on it: a fact reported in a
+    filing became known when the filing did.
+    """
+
+    dataset: str
+    on: tuple[str, ...]
+    column: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "on", tuple(self.on))
+        if not self.on:
+            raise SpecError(f"a lookup into {self.dataset} needs columns to match on")
+
+
+#: The rule every interval dataset gets: a row ends on or after the day it starts.
+INTERVAL_ORDER = "interval_ends_after_it_starts"
+
+_MOMENT_TYPES = ("DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE")
 
 
 @dataclass(frozen=True)
@@ -72,6 +111,26 @@ class DatasetSpec:
     ``coverage``
         How the dataset's time is cut into cells that are owed; without it
         the planner leaves the dataset alone.
+    ``available``
+        When a row could first be known: a date or timestamp column of this
+        dataset, or a :class:`Lookup` into another. A read *as of* a moment
+        keeps only the rows known by then. Without it the dataset makes no
+        point-in-time claim and a read as of a moment is refused.
+    ``fact``
+        For a dataset that keeps several versions of one fact (a figure as
+        first reported and as restated), the key columns that name the fact
+        whatever its version. A read keeps one row per fact: the version
+        known latest by its moment. Needs ``available``.
+    ``prices``
+        The per-share price columns an adjusted read restates (see
+        :mod:`equitylake_core.adjust`); without them the dataset is not
+        adjustable.
+    ``interval``
+        For a dataset whose rows hold over a span of days (see
+        :mod:`equitylake_core.intervals`): a row that ends before it starts is
+        refused, and so is a write that makes two rows equal on its ``over``
+        columns overlap. A read can keep the rows that hold on one day. The
+        start may be empty even when it is a key column.
     """
 
     name: str
@@ -84,6 +143,38 @@ class DatasetSpec:
     rules: tuple[Rule, ...] = ()
     description: str = ""
     coverage: Coverage | None = None
+    available: str | Lookup | None = None
+    fact: tuple[str, ...] = ()
+    prices: tuple[str, ...] = ()
+    interval: Interval | None = None
+    #: The key names one row. False for a dataset that keeps a row per fetch
+    #: of the same fact (its revisions then never claim unique keys, and no
+    #: write scans for duplicates).
+    unique: bool = True
+    #: Raised by the market when the stored rows change shape or meaning.
+    schema_version: int = 1
+    #: The market's fingerprint of the rows' shape and meaning; empty for
+    #: :attr:`contract_fingerprint` to take the core's, of what the spec says.
+    fingerprint: str = ""
+
+    @property
+    def contract_fingerprint(self) -> str:
+        """What each revision records as the shape its rows have."""
+        if self.fingerprint:
+            return self.fingerprint
+        import hashlib
+        import json
+
+        shape = {
+            "name": self.name,
+            "columns": dict(self.columns),
+            "key": list(self.key),
+            "time": self.time,
+            "partition": self.partition,
+            "schema_version": self.schema_version,
+        }
+        encoded = json.dumps(shape, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
 
     def __post_init__(self) -> None:
         if not _NAME.match(self.name):
@@ -99,6 +190,8 @@ class DatasetSpec:
         if not key:
             raise SpecError(f"{self.name}: no key")
         object.__setattr__(self, "key", key)
+        if isinstance(self.schema_version, bool) or int(self.schema_version) < 1:
+            raise SpecError(f"{self.name}: schema_version must be a positive integer")
         if self.partition not in PARTITIONS:
             raise SpecError(f"{self.name}: unknown partition {self.partition!r}")
         if self.partition != "none" and self.time is None:
@@ -110,11 +203,25 @@ class DatasetSpec:
         object.__setattr__(self, "sort", sort)
         object.__setattr__(self, "order", order)
         object.__setattr__(self, "rules", tuple(self.rules))
+        object.__setattr__(self, "prices", tuple(self.prices))
+        span = self.interval
+        if span is not None:
+            for column in (span.start, span.end):
+                kind = columns.get(column)
+                if kind is None:
+                    raise SpecError(f"{self.name}: interval column {column!r} is not a column")
+                if kind.upper() != "DATE":
+                    raise SpecError(f"{self.name}: interval column {column!r} is {kind}, not DATE")
+            if not any(rule.name == INTERVAL_ORDER for rule in self.rules):
+                order_rule = Rule(INTERVAL_ORDER, f'"{span.end}" >= "{span.start}"')
+                object.__setattr__(self, "rules", (*self.rules, order_rule))
         used = {
             "key": key,
             "time": (self.time,) if self.time else (),
             "sort": sort,
             "order": order,
+            "price": self.prices,
+            "interval": span.over if span is not None else (),
         }
         for role, names in used.items():
             for column in names:
@@ -127,6 +234,47 @@ class DatasetSpec:
             raise SpecError(f"{self.name}: two rules share a name")
         if self.coverage is not None:
             self._check_coverage(self.coverage)
+        self._check_availability()
+
+    def _check_availability(self) -> None:
+        fact = tuple(self.fact)
+        object.__setattr__(self, "fact", fact)
+        available = self.available
+        if isinstance(available, str):
+            kind = self.columns.get(available)
+            if kind is None:
+                raise SpecError(f"{self.name}: available column {available!r} is not a column")
+            if kind.upper() not in _MOMENT_TYPES:
+                raise SpecError(
+                    f"{self.name}: available column {available!r} is {kind}, not a date or timestamp"
+                )
+        elif isinstance(available, Lookup):
+            for column in available.on:
+                if column not in self.columns:
+                    raise SpecError(f"{self.name}: lookup column {column!r} is not a column")
+        elif available is not None:
+            raise SpecError(f"{self.name}: available is a column name or a Lookup")
+        if not fact:
+            return
+        if available is None:
+            raise SpecError(f"{self.name}: versions of a fact need an available declaration")
+        for column in fact:
+            if column not in self.key:
+                raise SpecError(f"{self.name}: fact column {column!r} is not a key column")
+        if len(set(fact)) != len(fact):
+            raise SpecError(f"{self.name}: a fact column is named twice")
+
+    @property
+    def required_key(self) -> tuple[str, ...]:
+        """The key columns a row must fill: all of them but an interval's start, which may be
+        empty (held since before anything says)."""
+        start = self.interval.start if self.interval is not None else None
+        return tuple(column for column in self.key if column != start)
+
+    @property
+    def version(self) -> tuple[str, ...]:
+        """The key columns that tell versions of one fact apart (none when the key is the fact)."""
+        return tuple(column for column in self.key if column not in self.fact)
 
     def _check_coverage(self, coverage: Coverage) -> None:
         if coverage.by == "write":
@@ -191,14 +339,41 @@ class DatasetSpec:
 
 
 class Registry:
-    """The datasets of one market, by name."""
+    """The datasets of one market, by name.
 
-    def __init__(self, specs: Iterable[DatasetSpec]):
+    *zone* is where the market trades: a date it is asked about (a read as of
+    a day, say) ends at that zone's midnight.
+    """
+
+    def __init__(self, specs: Iterable[DatasetSpec], *, zone: tzinfo = timezone.utc):
+        self.zone = zone
         self._specs: dict[str, DatasetSpec] = {}
         for spec in specs:
             if spec.name in self._specs:
                 raise SpecError(f"dataset {spec.name} is declared twice")
             self._specs[spec.name] = spec
+        for spec in self._specs.values():
+            if isinstance(spec.available, Lookup):
+                self._check_lookup(spec, spec.available)
+
+    def _check_lookup(self, spec: DatasetSpec, lookup: Lookup) -> None:
+        other = self._specs.get(lookup.dataset)
+        if other is None:
+            raise SpecError(f"{spec.name}: available looks into {lookup.dataset}, not declared")
+        if other.available is not None and not isinstance(other.available, str):
+            raise SpecError(f"{spec.name}: {lookup.dataset}'s availability is itself a lookup")
+        missing = [c for c in (*lookup.on, lookup.column) if c not in other.columns]
+        if missing:
+            raise SpecError(f"{spec.name}: {lookup.dataset} has no column(s) {', '.join(missing)}")
+        if other.columns[lookup.column].upper() not in _MOMENT_TYPES:
+            raise SpecError(
+                f"{spec.name}: {lookup.dataset}.{lookup.column} is not a date or timestamp"
+            )
+        if set(other.key) - set(lookup.on):
+            raise SpecError(
+                f"{spec.name}: {lookup.on} is not {lookup.dataset}'s key, so one row could "
+                "find several moments"
+            )
 
     def __getitem__(self, name: str) -> DatasetSpec:
         try:

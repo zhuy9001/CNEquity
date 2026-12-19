@@ -1,24 +1,37 @@
-# EquityLake Core on its own, for a market package that is not CNEquity.
+# EquityLake Core: its own distribution, kept in the CNEquity repository.
 #
-# The core is incubated inside the CNEquity repository and ships inside the
-# `cnequity` wheel. A second market installs just this directory instead:
-#
-#     [tool.uv.sources]
-#     equitylake-core = { path = "../CNEquity/src/equitylake_core", editable = true }
-#
-# The version is not released anywhere; it moves when the core gets its own repository.
+# CNEquity's pyproject makes this directory a uv workspace member, so a change
+# to the core and to CNEquity is one commit, while each ships as its own wheel.
+# `cnequity` depends on `equitylake-core==<this version>`: bump both together
+# whenever a release carries a change under src/equitylake_core.
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "equitylake-core"
-version = "0.0.1"
+version = "0.2.0"
 description = "The market-neutral lake engine: a snapshot catalog over immutable Parquet partition files"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = ["duckdb>=2.0", "polars>=1.32", "pyarrow>=15.0"]
+license-files = ["LICENSE"]
+readme = "README.md"
+dependencies = ["click>=8.1", "duckdb>=2.0", "polars>=1.32", "pyarrow>=15.0"]
+
+[project.optional-dependencies]
+# The read-only web console (equitylake_core.app.serve).
+serve = ["fastapi>=0.110", "uvicorn>=0.27"]
 
 [tool.setuptools]
-packages = ["equitylake_core"]
+packages = ["equitylake_core", "equitylake_core.app", "equitylake_core.app.serve"]
 package-dir = { equitylake_core = "." }
+
+[tool.setuptools.package-data]
+"equitylake_core.app.serve" = ["static/*"]
+
+# `pytest` from this directory runs the engine's tests with only the engine
+# (and pytest) installed; CNEquity's suite runs them too.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -p no:randomly"
+markers = ["real_backoff: keep the real retry backoffs (a marker CNEquity's suite honours)"]

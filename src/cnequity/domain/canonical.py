@@ -22,26 +22,26 @@ def canonical_policy(dataset: str) -> str:
     may correct existing keys; the spec's rules decide which observation wins.
     """
     spec = DATASETS.get(dataset)
-    return spec.canonical_policy if spec is not None else "observation_recency_v1"
+    return spec.canonical.policy if spec is not None else "observation_recency_v1"
 
 
 def evidence_rule(dataset: str) -> EvidenceRule | None:
     """The authority ordering *dataset* declares, if any."""
     spec = DATASETS.get(dataset)
-    return spec.evidence_rule if spec is not None else None
+    return spec.canonical.evidence_rule if spec is not None else None
 
 
 def carried_evidence(dataset: str) -> CarriedEvidence | None:
     """The evidence *dataset* carries between observations of the same terms, if any."""
     spec = DATASETS.get(dataset)
-    return spec.carried_evidence if spec is not None else None
+    return spec.canonical.carried_evidence if spec is not None else None
 
 
 def merge_group(dataset: str) -> list[str]:
     """Columns whose equal values are judged together: the spec's group, else the key."""
     spec = DATASETS.get(dataset)
-    if spec is not None and spec.merge_group:
-        return list(spec.merge_group)
+    if spec is not None and spec.canonical.merge_group:
+        return list(spec.canonical.merge_group)
     return list(PRIMARY_KEYS.get(dataset, []))
 
 
@@ -57,10 +57,10 @@ def _source_rank_expr(dataset: str, columns: set[str]) -> pl.Expr | None:
     if spec is None:
         return pl.lit(0)
     rank = pl.lit(0)
-    if spec.backup_source:
-        rank = pl.when(pl.col("source") == spec.backup_source).then(1).otherwise(rank)
-    if spec.primary_source:
-        rank = pl.when(pl.col("source") == spec.primary_source).then(2).otherwise(rank)
+    if spec.sources.backup_source:
+        rank = pl.when(pl.col("source") == spec.sources.backup_source).then(1).otherwise(rank)
+    if spec.sources.primary_source:
+        rank = pl.when(pl.col("source") == spec.sources.primary_source).then(2).otherwise(rank)
     return rank
 
 
@@ -70,10 +70,10 @@ def source_rank_sql(dataset: str, columns: Iterable[str]) -> str | None:
         return None
     spec = DATASETS.get(dataset)
     cases: list[str] = []
-    if spec and spec.backup_source:
-        cases.append(f"WHEN source = {_sql_literal(spec.backup_source)} THEN 1")
-    if spec and spec.primary_source:
-        cases.append(f"WHEN source = {_sql_literal(spec.primary_source)} THEN 2")
+    if spec and spec.sources.backup_source:
+        cases.append(f"WHEN source = {_sql_literal(spec.sources.backup_source)} THEN 1")
+    if spec and spec.sources.primary_source:
+        cases.append(f"WHEN source = {_sql_literal(spec.sources.primary_source)} THEN 2")
     return "CASE " + " ".join(cases) + " ELSE 0 END" if cases else None
 
 
@@ -130,6 +130,33 @@ def _sort_for_canonical(frame, dataset: str):
     # fetch timestamp first so they cannot override a timestamped observation;
     # this mirrors DuckDB's ``fetched_at DESC NULLS LAST`` ordering.
     return frame.sort(sort_cols, descending=descending, nulls_last=False, maintain_order=True)
+
+
+def pit_canonical_rows(frame: pl.DataFrame, dataset: str, *, history: bool) -> pl.DataFrame:
+    """One row per primary key of a PIT dataset, chosen as the storage merge chooses.
+
+    A PIT dataset stores every observation it was given, so one announced
+    version (its primary key) can hold several sources' copies of it. The
+    copies are not vintages: the declared evidence class wins first, then the
+    later observation, then source priority, as in the merge and the views.
+    With *history*, every row of the winning source and evidence class stays,
+    so a same-day correction from that source is still part of the history.
+    """
+    keys = PRIMARY_KEYS.get(dataset, [])
+    if frame.is_empty() or not keys or not set(keys) <= set(frame.columns):
+        return frame
+    ordered = _sort_for_canonical(frame, dataset)
+    if not history:
+        out = ordered.unique(subset=keys, keep="last", maintain_order=True)
+        return out.drop(*_HELPER_COLUMNS, strict=False)
+    winner = []
+    if "source" in ordered.columns:
+        winner.append(pl.col("source").eq_missing(pl.col("source").last().over(keys)))
+    if _EVIDENCE_RANK in ordered.columns:
+        winner.append(pl.col(_EVIDENCE_RANK).eq_missing(pl.col(_EVIDENCE_RANK).last().over(keys)))
+    if winner:
+        ordered = ordered.filter(pl.all_horizontal(winner))
+    return ordered.drop(*_HELPER_COLUMNS, strict=False)
 
 
 def _retain_carried_evidence(frame, dataset):
@@ -194,13 +221,13 @@ def authoritative_rows_only(frame, dataset: str):
     official row exists for that index and day.
     """
     spec = DATASETS.get(dataset)
-    if spec is None or not spec.authoritative_sources:
+    if spec is None or not spec.canonical.authoritative_sources:
         return frame
     group = merge_group(dataset)
     columns = frame.collect_schema().names() if isinstance(frame, pl.LazyFrame) else frame.columns
     if not {"source", *group} <= set(columns):
         return frame
-    official = pl.col("source").is_in(spec.authoritative_sources)
+    official = pl.col("source").is_in(spec.canonical.authoritative_sources)
     return frame.filter(official | ~official.any().over(group))
 
 
@@ -218,7 +245,7 @@ def one_share_distribution_per_event(frame, dataset: str):
     whichever run wrote either side.
     """
     spec = DATASETS.get(dataset)
-    sources = spec.combined_share_sources if spec is not None else ()
+    sources = spec.canonical.combined_share_sources if spec is not None else ()
     if not sources:
         return frame
     columns = frame.collect_schema().names() if isinstance(frame, pl.LazyFrame) else frame.columns

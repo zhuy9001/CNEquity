@@ -255,5 +255,66 @@ def test_the_core_imports_no_market_package():
     assert not offenders, offenders
 
 
+def _core_names_used(path: Path) -> set[tuple[str, str]]:
+    """``(core module, name)`` pairs *path* uses: from-imports and attributes of an imported module."""
+    import importlib.util
+
+    def is_module(name: str) -> bool:
+        try:
+            return importlib.util.find_spec(name) is not None
+        except ModuleNotFoundError:
+            return False
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    used: set[tuple[str, str]] = set()
+    modules: dict[str, str] = {}  # local name -> core module
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            if node.module.split(".")[0] != "equitylake_core":
+                continue
+            for alias in node.names:
+                if is_module(f"{node.module}.{alias.name}"):
+                    modules[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                else:
+                    used.add((node.module, alias.name))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == "equitylake_core" and alias.asname:
+                    modules[alias.asname] = alias.name
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            module = modules.get(node.value.id)
+            if module is not None and not is_module(f"{module}.{node.attr}"):
+                used.add((module, node.attr))
+    return used
+
+
+def test_the_market_uses_only_the_core_public_api():
+    """A name the core leaves out of ``__all__`` is internal: this package may not use it."""
+    import importlib
+
+    offenders = []
+    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
+        for module, name in sorted(_core_names_used(path)):
+            if name not in getattr(importlib.import_module(module), "__all__", ()):
+                offenders.append(f"{path.relative_to(PACKAGE_ROOT)}: {module}.{name}")
+    assert not offenders, (
+        "these use core names outside its public API; use a public one, or make the "
+        "name public in the core (__all__ and core_public_api.txt):\n  " + "\n  ".join(offenders)
+    )
+
+
 if __name__ == "__main__":
     sys.stdout.write("\n".join(sorted(boundary_violations())) + "\n")
+
+
+def test_the_registry_uses_the_shared_column_names():
+    from cnequity.domain.core_registry import core_registry
+    from equitylake_core.concepts import check
+
+    allowed = {
+        # A public field in 万股 (10,000 shares) with decimals: 77,089 of 178,203
+        # rows on 2026-12-11 are fractional, and volume * price = amount in 万元.
+        "block_trades.volume": "public field in 10,000-share units",
+    }
+    assert check(core_registry(), allowed) == []

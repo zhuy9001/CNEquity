@@ -23,6 +23,7 @@ from cnequity.cli._root import cli, run
 from cnequity.cli._shared import _cfg, attach_log_file, config_option, resolve_config_path
 from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import N_, Message, _
+from cnequity.orchestrator.run_table import RUNS
 from cnequity.progress import step_scope
 from cnequity.sqlite_readonly import connect_readonly
 
@@ -97,11 +98,8 @@ def _group_failures(cfg, session) -> tuple[dict[str, str], set[str]]:
         return {}, set()
     latest: dict[str, tuple[str, str | None]] = {}
     with closing(connect_readonly(path)) as conn:
-        # A manifest the current release has not opened yet has no reason column.
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(ingestion_runs)")}
-        reason = "reason_code" if "reason_code" in columns else "NULL"
         query = (
-            f"SELECT job_name, status, {reason} FROM ingestion_runs "
+            f"SELECT job_name, status, reason_code FROM {RUNS} "
             "WHERE job_name LIKE 'daily:%' AND json_extract(metadata_json, '$.trade_date') = ? "
             "ORDER BY started_at"
         )
@@ -193,7 +191,7 @@ def _notify(title: str, message: str) -> None:
 
 def _run_due_full_audit(cfg, config_path: str, today) -> int | None:
     """Record a completed audit, including one that returned quality findings."""
-    from cnequity.cli.quality_cmds import audit
+    from cnequity.cli.quality_cmds import full_audit
     from cnequity.meta_layout import SCHEDULER
     from cnequity.ops.records import atomic_write
     from cnequity.orchestrator.run_window import FULL_AUDIT_JOB, marker_path, pending_full_audit
@@ -206,16 +204,7 @@ def _run_due_full_audit(cfg, config_path: str, today) -> int | None:
         if due is None:
             return None
         click.echo(f"--- {_('Whole-lake audit')} ---", err=True)
-        try:
-            click.get_current_context().invoke(
-                audit, config_path=config_path, full=True, quality_only=True
-            )
-        except SystemExit as exc:
-            if exc.code != 1:
-                raise
-            result = 1
-        else:
-            result = 0
+        result = full_audit(cfg, quality_only=True)
         atomic_write(
             marker_path(cfg.meta_root, FULL_AUDIT_JOB, due),
             {"date": today.isoformat(), "exit_code": result},
@@ -243,10 +232,14 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
     """Check the daily update, apply catalog retention, and back up metadata.
 
     \b
-    Checks daily group results, retries outstanding keys, runs the audit and freshness
+    Checks daily group results, retries outstanding keys, applies the repairs the lake
+    itself proves are needed (listing dates, traded status keys, fund volumes,
+    corporate action gaps), runs the audit and freshness
     gate, probes sources, and checks run evidence. If a catalog exists, maintenance
-    applies retention and can delete expired snapshots and files. It also writes
-    and rotates metadata backups, packs raw-archive days older than
+    merges small files of settled partitions, then applies retention and can delete
+    expired snapshots and files. It also writes
+    and rotates metadata backups, backs up each finished raw capture day once,
+    packs raw-archive days older than
     [raw_archive].pack_after_days, previews routine cleanup, and fails when free
     disk space is below [storage.free_space].warn_gb.
     The timer schedules the weekly whole-lake audit separately. Use --full-audit-only
@@ -254,7 +247,7 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
 
     """
     from cnequity.diagnostics.source_health import effective_vantage
-    from cnequity.storage.meta_backup import backup_meta
+    from cnequity.storage.meta_backup import backup_meta, backup_raw
 
     cfg = _cfg(config_path)
     attach_log_file(cfg, "run-maintain")
@@ -280,9 +273,26 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
     # source could not answer yet, Baostock posts halts about a week late) are
     # asked here.
     for dataset in _owed_datasets(cfg):
-        argv = _cne("backfill", dataset, "--outstanding", "--config", path)
+        argv = _cne("sync", "--datasets", dataset, "--outstanding", "--config", path)
         if _maintenance_check(_("Outstanding keys: {dataset}").format(dataset=dataset), argv):
             notes.append(_("Outstanding keys: {dataset}").format(dataset=dataset))
+    # Repairs whose need the lake itself proves; the audit below sees their rows.
+    from cnequity.storage.repairs.routine import run_routine_repairs
+
+    click.echo("--- " + _("Routine repairs") + " ---", err=True)
+    for outcome in run_routine_repairs(cfg, today):
+        if outcome.get("error"):
+            line = _("{repair}: failed ({error})").format(
+                repair=outcome["repair"], error=outcome["error"]
+            )
+            notes.append(line)
+        elif outcome["applied"]:
+            line = _("{repair}: {rows} rows published").format(
+                repair=outcome["repair"], rows=outcome["rows"]
+            )
+        else:
+            line = _("{repair}: nothing to repair").format(repair=outcome["repair"])
+        click.echo(f"  {line}", err=True)
     for label, args, gating in (audit, *_CHECKS):
         argv = list(args)
         if args[0] == "status" and gate_groups:
@@ -297,6 +307,13 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
     from equitylake_core.catalog import CATALOG_FILE
 
     if (lake_root(cfg) / CATALOG_FILE).exists():
+        # Before retention: the files a merge replaces then go when their
+        # revision ages out, like any other.
+        if _maintenance_check(
+            N_("Merging small files"),
+            _cne("storage", "compact", "--apply", "--config", path),
+        ):
+            notes.append(_("Merging small files"))
         if _maintenance_check(
             N_("Lake catalog retention"),
             _cne("storage", "catalog-retention", "--apply", "--config", path),
@@ -325,6 +342,22 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
     except (OSError, ValueError) as exc:
         click.echo(_("Metadata backup failed: {exc}").format(exc=exc), err=True)
         problems.append(_("Metadata backup"))
+    # Before packing: a day is copied in whatever form it has, once.
+    try:
+        with step_scope(Message(N_("Raw archive backup"))):
+            raw = backup_raw(cfg.meta_root, cfg.backup_root)
+        if raw.busy:
+            click.echo(_("Raw archive backup skipped: packing is running."), err=True)
+        else:
+            click.echo(
+                _("Backed up {days} raw capture day(s) ({size:,} bytes); {kept} kept.").format(
+                    days=len(raw.written), size=raw.size_bytes, kept=raw.kept
+                ),
+                err=True,
+            )
+    except OSError as exc:
+        click.echo(_("Raw archive backup failed: {exc}").format(exc=exc), err=True)
+        problems.append(_("Raw archive backup"))
 
     if cfg.raw_archive_pack_after_days and _maintenance_check(
         N_("Raw archive packing"), _cne("storage", "raw-pack", "--apply", "--config", path)
@@ -383,7 +416,7 @@ def schedule():
     \b
     The timer belongs to the current user (launchd on macOS, cron on Linux, Task Scheduler
     on Windows) and checks once a minute. Each trading day, once [job.daily].run_at
-    (Beijing time) has passed, it runs `cne run daily`, then `cne run maintain`; after
+    (Beijing time) has passed, it runs `cne sync`, then `cne run maintain`; after
     [job.stale].run_at it retries the snapshots the day missed. It is the same timer the
     dashboard's operations page manages, so either place shows and changes it.
 
@@ -426,12 +459,20 @@ def _legacy_jobs() -> list[str]:
 def schedule_status(config_path: str, as_json: bool):
     """Show whether the timer is installed and active, what it runs, and when it last checked."""
     from cnequity.ops.catalog import OpsError
+    from equitylake_core.app.install import installed_from
 
     try:
-        home = _service(config_path).home()
+        service = _service(config_path)
+        home = service.home()
     except OpsError as exc:
         raise click.ClickException(str(exc)) from None
     legacy = _legacy_jobs()
+    # The code the installed timer runs: a pinned commit, or this install.
+    code = (
+        installed_from(service.backend.argv[0], "cnequity")
+        if (home.get("native") or {}).get("installed")
+        else None
+    )
     if as_json:
         keys = ("backend", "enabled", "daily", "stale", "daily_run_at", "stale_run_at")
         payload = {key: home.get(key) for key in keys}
@@ -443,6 +484,7 @@ def schedule_status(config_path: str, as_json: bool):
             timer_health=home.get("timer_health"),
             last_tick=home.get("last_tick"),
             native=home.get("native"),
+            code=code,
             legacy_jobs=legacy,
         )
         click.echo(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
@@ -458,6 +500,8 @@ def schedule_status(config_path: str, as_json: bool):
     click.echo(
         _("Scheduled update: {state} ({backend})").format(state=state, backend=home.get("backend"))
     )
+    if code:
+        click.echo(_("  Runs cnequity {code}").format(code=code))
     if home.get("daily"):
         click.echo(
             _("  Daily update after {at} Beijing time, then maintenance").format(

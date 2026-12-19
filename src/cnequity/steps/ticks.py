@@ -22,6 +22,7 @@ from datetime import date, timedelta
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.config.errors import SettingError
 from cnequity.datasets.trade_ticks.tdx import fetch_trade_ticks_batch
 from cnequity.domain.datasets import get_dataset
 from cnequity.domain.schemas import normalize_with_source
@@ -71,7 +72,7 @@ def _validate_tick_batch(
     return normalized
 
 
-class TradeTicksScopeError(RuntimeError):
+class TradeTicksScopeError(SettingError):
     """Raised when the configured scope cannot be resolved to symbols."""
 
 
@@ -93,9 +94,14 @@ def resolve_scope(config: Config) -> list[str]:
                 "[trade_ticks].scope = 'watchlist' but [trade_ticks].symbols is empty"
             )
     elif scope.startswith("index:"):
-        from cnequity.steps.intraday import _index_members
+        from cnequity.query.intraday_scope import _index_members
 
-        symbols = _index_members(config, scope.split(":", 1)[1].strip())
+        symbols = _index_members(
+            config,
+            scope.split(":", 1)[1].strip(),
+            section="trade_ticks",
+            error=TradeTicksScopeError,
+        )
     else:
         raise TradeTicksScopeError(
             f"unknown [trade_ticks].scope {scope!r} (expected 'watchlist' or 'index:<symbol>')"

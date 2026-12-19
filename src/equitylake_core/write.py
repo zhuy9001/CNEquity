@@ -49,6 +49,20 @@ from equitylake_core.catalog import (
     quote_literal,
 )
 
+__all__ = [
+    "Check",
+    "digest_algorithm",
+    "files_digest",
+    "Record",
+    "Replacement",
+    "rows_digest",
+    "RowsDigest",
+    "Swap",
+    "Write",
+    "WriteRejected",
+    "WriteResult",
+]
+
 
 class WriteRejected(RuntimeError):
     """A replacement or a check refused the write; nothing was committed."""
@@ -72,6 +86,9 @@ class Swap:
     add: tuple[str, ...] = ()
     #: Data files of the table (as ``filename`` reports them), dropped whole.
     remove: tuple[str, ...] = ()
+    #: The declared columns (name, SQL type): a table this creates, and a column
+    #: it adds, takes the declared type rather than the one a file happens to have.
+    columns: tuple[tuple[str, str], ...] = ()
 
 
 #: A check gets the catalog inside the open transaction and returns a refusal, or ``None``.
@@ -168,6 +185,7 @@ class Write:
     checks: list[tuple[str, Check]] = field(default_factory=list)
     records: list[tuple[str, Record]] = field(default_factory=list)
     frames: list[tuple[str, object]] = field(default_factory=list)
+    drops: list[str] = field(default_factory=list)
     outcome: TransactionOutcome = field(default_factory=TransactionOutcome, init=False)
     placed: list[Path] = field(default_factory=list, init=False)
 
@@ -179,13 +197,26 @@ class Write:
             for path in self.placed:
                 path.unlink(missing_ok=True)
 
-    def place(self, source: Path, target: Path, *, conform_to: str | None = None) -> None:
-        """Place an immutable file for this write, reclaiming it on a confirmed rollback."""
+    def place(
+        self,
+        source: Path,
+        target: Path,
+        *,
+        conform_to: str | None = None,
+        types: Mapping[str, str] | None = None,
+    ) -> None:
+        """Place an immutable file for this write, reclaiming it on a confirmed rollback.
+
+        With *conform_to*, the file is written again with that table's column
+        types, or with *types* (name to SQL type) for a table not created yet.
+        """
         if self.outcome.status != "not_committed":
             raise ValueError("open a new write to place more files")
         self.placed.append(target)
         if conform_to is not None:
-            self.catalog.conform_file(conform_to, source, target)
+            self.catalog.conform_file(
+                conform_to, source, target, types=None if types is None else dict(types)
+            )
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
@@ -220,16 +251,30 @@ class Write:
         )
 
     def swap(
-        self, table: str, *, add: Sequence[str | Path] = (), remove: Sequence[str | Path] = ()
+        self,
+        table: str,
+        *,
+        add: Sequence[str | Path] = (),
+        remove: Sequence[str | Path] = (),
+        columns: Mapping[str, str] | None = None,
     ) -> None:
-        """Register the files *add* as data files of *table* and drop the files *remove* whole."""
+        """Register the files *add* as data files of *table* and drop the files *remove* whole.
+
+        *columns* are the table's declared columns (name to SQL type): a table
+        this creates, or a column it adds, gets the declared type.
+        """
         self.swaps.append(
             Swap(
                 table,
                 tuple(Path(path).as_posix() for path in add),
                 tuple(Path(path).as_posix() for path in remove),
+                tuple((columns or {}).items()),
             )
         )
+
+    def drop(self, table: str) -> None:
+        """Remove *table* in this write; earlier snapshots keep its files until they expire."""
+        self.drops.append(table)
 
     def check(self, name: str, check: Check) -> None:
         self.checks.append((name, check))
@@ -250,7 +295,7 @@ class Write:
     def commit(self, *, message: str | None = None) -> WriteResult:
         if self.placed and self.outcome.status != "not_committed":
             raise ValueError("open a new write to publish more files")
-        if not (self.replacements or self.swaps or self.records or self.frames):
+        if not (self.replacements or self.swaps or self.records or self.frames or self.drops):
             raise ValueError("nothing to write")
         rows: dict[str, int] = {}
         with ExitStack() as inputs:
@@ -263,6 +308,8 @@ class Write:
                 inputs.callback(self.catalog.con.unregister, name)
                 frame_inputs.append((table, name))
             inputs.enter_context(self.catalog.transaction(message=message, outcome=self.outcome))
+            for table in self.drops:
+                self.catalog.execute(f"DROP TABLE IF EXISTS {quote_identifier(table)}")
             for table, columns in self.creations:
                 if not self.catalog.has_table(table):
                     listed = ", ".join(f"{quote_identifier(name)} {kind}" for name, kind in columns)
@@ -368,9 +415,14 @@ def apply_swap(catalog: Catalog, item: Swap) -> int:
             raise WriteRejected(f"{item.table}: no such table to drop files from")
         if not item.add:
             return 0
-        catalog.execute(f"CREATE TABLE {table} AS SELECT * FROM {_scan(item.add)} LIMIT 0")
+        if item.columns:
+            listed = ", ".join(f"{quote_identifier(name)} {kind}" for name, kind in item.columns)
+            catalog.execute(f"CREATE TABLE {table} ({listed})")
+            _add_missing_columns(catalog, item.table, item.add)
+        else:
+            catalog.execute(f"CREATE TABLE {table} AS SELECT * FROM {_scan(item.add)} LIMIT 0")
     elif item.add:
-        _add_missing_columns(catalog, item.table, item.add)
+        _add_missing_columns(catalog, item.table, item.add, dict(item.columns))
     if item.remove:
         listed = files_literal(item.remove)
         wanted = len({file_key(path) for path in item.remove})
@@ -389,10 +441,17 @@ def apply_swap(catalog: Catalog, item: Swap) -> int:
     return added
 
 
-def _add_missing_columns(catalog: Catalog, table: str, files: tuple[str, ...]) -> None:
+def _add_missing_columns(
+    catalog: Catalog,
+    table: str,
+    files: tuple[str, ...],
+    declared: Mapping[str, str] | None = None,
+) -> None:
+    """Add each column the files have and the table lacks: its declared type, else the file's."""
     present = {row[0] for row in catalog.execute(f"DESCRIBE {quote_identifier(table)}").fetchall()}
     for name, kind, *_ in catalog.execute(f"DESCRIBE SELECT * FROM {_scan(files)}").fetchall():
         if name not in present:
+            kind = (declared or {}).get(name, kind)
             catalog.execute(
                 f"ALTER TABLE {quote_identifier(table)} ADD COLUMN {quote_identifier(name)} {kind}"
             )

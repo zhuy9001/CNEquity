@@ -1,6 +1,12 @@
 # 故障排查
 
-先确定失败范围，再动手：`cne status` 看最近一次运行，`cne status --run <运行 ID>` 看各阶段，`cne status --datasets` 看各数据集的覆盖与新鲜度，`cne doctor` 检查安装、配置和湖的状态。检查结果写在 `meta/quality/findings/<运行 ID>.json`。任何一步失败都不会改动已发布的数据，所以不要通过删除湖目录、锁文件或手改数据文件来消除报错。
+按症状查原因和处理：先用下面的命令确定失败范围，再到对应小节的表格里找现象。
+
+`cne status` 看最近一次运行，`cne status --run <运行 ID>` 看各阶段，`cne status --datasets` 看各数据集的覆盖与新鲜度，`cne doctor` 检查安装、配置和湖的状态。检查结果写在 `meta/quality/findings/<运行 ID>.json`。
+
+!!! warning "不要删文件消除报错"
+
+    任何一步失败都不会改动已发布的数据，所以不要通过删除湖目录、锁文件或手改数据文件来消除报错。
 
 ## 查询与发布 {#query-and-publish}
 
@@ -28,7 +34,9 @@
 
 ## 来源与限流 {#sources}
 
-原则：时间可以等，被封禁的代价远高于多等一天。不要为了加快速度调低请求间隔、开多进程请求同一个免费来源，或轮换出口继续已被拒绝的请求。
+!!! warning "宁可多等，不要被封"
+
+    时间可以等，被封禁的代价远高于多等一天。不要为了加快速度调低请求间隔、开多进程请求同一个免费来源，或轮换出口继续已被拒绝的请求。
 
 | 现象 | 原因与处理 |
 |---|---|
@@ -44,9 +52,9 @@
 
 | 现象 | 原因与处理 |
 |---|---|
-| `cne status --datasets` 显示落后 | 确认最近交易日跑过对应的组，用 `cne run daily --group <名称>` 重跑。季频数据集按自己的周期判断，每周组按上次应跑的交易日判断 |
-| 非交易日 `cne run daily` 显示 `skipped` | `reason_code` 为 `non_trading_day`，正常。漏跑的交易日用 `cne run daily --trade-date <日期>` 补 |
-| 历史有缺口 | `cne backfill <数据集> --start ... --end ... --plan` 先看计划，再去掉 `--plan` 执行。已确认为空的日子默认跳过，`--redo empty` 再问一次。只有快照的数据集补不回过去 |
+| `cne status --datasets` 显示落后 | 确认最近交易日跑过对应的组，用 `cne sync --group <名称>` 重跑，或 `cne sync --datasets <名称>` 只补这个数据集。季频数据集按自己的周期判断，每周组按上次应跑的交易日判断 |
+| 非交易日 `cne sync` 显示 `skipped` | `reason_code` 为 `non_trading_day`，正常。漏跑的交易日用 `cne sync --trade-date <日期>` 补 |
+| 历史有缺口 | `cne sync --datasets <数据集> --start ... --end ... --plan` 先看计划，再去掉 `--plan` 执行。已确认为空的日子默认跳过，`--redo empty` 再问一次。只有快照的数据集补不回过去 |
 | 某数据集的来源已经停止 | 用 `[datasets.history_until]` 写明历史到哪天为止，之后不再算欠着 |
 | 磁盘不足 | 可用空间低于 `[storage.free_space].stop_gb` 时写入会拒绝开始并提示原因。先用 `cne storage usage` 看空间用在哪里、删除各部分至少能释放多少（快照和演练副本在 APFS 和支持 reflink 的 Linux 文件系统如 btrfs、XFS 上是克隆，`du` 会多算；ext4 不支持克隆，副本占满整份空间）。`cne run clean` 先列出可清理的旧修订、已合并的 staging、过期日志和来源快照，交互确认后删除；未完成的运行默认保留供续跑。小磁盘可以调小 `[storage.retention].keep_generations` |
 
@@ -72,4 +80,8 @@
 | `localhost:8787` 打不开而 `127.0.0.1:8787` 可以 | 升级到当前版本，回环地址同时接受两种写法 |
 | 改了配置里的 `data.root` 后控制台仍显示旧湖 | `cne serve` 一直使用启动时的湖，重启后切换 |
 
+## 下一步 {#next}
+
 问题无法定位时，附上 `cne doctor` 输出、命令、运行 ID 和脱敏后的日志提交 Issue。不要在 Issue 里贴凭证或个人数据路径。
+
+日常操作见[日常更新](runbook.md)，命令的联网与写入见[联网与写入清单](../operations/cli-surface.md)。

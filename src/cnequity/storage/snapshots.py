@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from cnequity.config import Config
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
 from cnequity.domain.datasets import DATASETS
 from cnequity.meta_layout import lake_dir
 from cnequity.progress import sweep_progress
@@ -456,13 +456,14 @@ def _read_json_object(path: Path) -> dict[str, Any]:
 
 
 def _manifest_contract_issues(manifest: Mapping[str, Any]) -> list[str]:
-    """Return contract inconsistencies recorded in a snapshot manifest.
+    """Return contract records a snapshot manifest holds inconsistently.
 
-    The file hashes protect bytes, but the manifest itself also carries the
-    registry contract and is intentionally not included in its own file list.
-    Checking both the global registry identity and every selected dataset
-    prevents a manifest-only edit from changing the meaning of an otherwise
-    byte-identical snapshot.
+    The manifest records, per dataset, the schema version and contract
+    fingerprint it was taken under. Verify checks that record against itself,
+    not against this release's registry: a later release changes the registry
+    (a source moves, a schema version goes up), and the snapshot's bytes and
+    meaning stay what they were. Whether this code can restore it is
+    :func:`_restore_issues`'s question.
     """
 
     issues: list[str] = []
@@ -475,8 +476,6 @@ def _manifest_contract_issues(manifest: Mapping[str, Any]) -> list[str]:
 
     global_expected = manifest.get("contract_fingerprint")
     if not isinstance(global_expected, str) or not global_expected:
-        issues.append("contract_fingerprint")
-    elif global_expected != contract_fingerprint():
         issues.append("contract_fingerprint")
 
     contracts = manifest.get("contracts")
@@ -492,22 +491,40 @@ def _manifest_contract_issues(manifest: Mapping[str, Any]) -> list[str]:
         issues.append("contract_fingerprints")
         aliases = {}
     for dataset in datasets:
-        try:
-            expected = contracts.get(dataset)
-            if not isinstance(expected, Mapping):
-                issues.append(f"contract:{dataset}")
-                continue
-            actual = dataset_contract(dataset)
-            expected_schema = expected.get("schema_version")
-            if isinstance(expected_schema, bool) or expected_schema != actual.get("schema_version"):
-                issues.append(f"contract:{dataset}:schema_version")
-            if expected.get("fingerprint") != contract_fingerprint(dataset):
-                issues.append(f"contract:{dataset}")
-            if isinstance(aliases, Mapping) and dataset in aliases:
-                if aliases.get(dataset) != contract_fingerprint(dataset):
-                    issues.append(f"contract_fingerprints:{dataset}")
-        except (KeyError, TypeError, ValueError):
+        recorded = contracts.get(dataset)
+        if not isinstance(recorded, Mapping):
             issues.append(f"contract:{dataset}")
+            continue
+        schema = recorded.get("schema_version")
+        if isinstance(schema, bool) or not isinstance(schema, int) or schema < 1:
+            issues.append(f"contract:{dataset}:schema_version")
+        fingerprint = recorded.get("fingerprint")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            issues.append(f"contract:{dataset}")
+        elif isinstance(aliases, Mapping) and dataset in aliases:
+            if aliases.get(dataset) != fingerprint:
+                issues.append(f"contract:{dataset}")
+    return issues
+
+
+def _restore_issues(manifest: Mapping[str, Any]) -> list[str]:
+    """Datasets of a verified snapshot that this release cannot restore.
+
+    One this release does not register, or one recorded under a newer schema
+    version than this release writes: the snapshot came from a newer
+    cnequity. An older schema version restores as it was written, the way a
+    lake keeps revisions an earlier release wrote; a storage migration the
+    snapshot predates stays owed in the lake record it carries.
+    """
+    issues: list[str] = []
+    for dataset in manifest["datasets"]:
+        if dataset not in DATASETS:
+            issues.append(f"{dataset} (not registered in this release)")
+            continue
+        recorded = int(manifest["contracts"][dataset]["schema_version"])
+        current = int(dataset_contract(dataset)["schema_version"])
+        if recorded > current:
+            issues.append(f"{dataset} (schema version {recorded}; this release writes {current})")
     return issues
 
 
@@ -822,9 +839,15 @@ class SnapshotStore:
         _reject_symlink_path(self.config.meta_root, label="metadata root")
         _reject_symlink_path(self.config.data_root, label="data root")
         if research:
-            from cnequity.storage.research_inputs import RESEARCH_DATASETS
+            from cnequity.storage.read_context import revision_store
+            from cnequity.storage.research_inputs import (
+                OPTIONAL_RESEARCH_DATASETS,
+                RESEARCH_DATASETS,
+            )
 
-            datasets = sorted(set(datasets) | RESEARCH_DATASETS)
+            store = revision_store(self.config)
+            optional = {d for d in OPTIONAL_RESEARCH_DATASETS if store.revision_id(d) is not None}
+            datasets = sorted(set(datasets) | RESEARCH_DATASETS | optional)
         from cnequity.storage.catalog_bridge import lake_root
         from equitylake_core.lock import lake_read
 
@@ -883,7 +906,7 @@ class SnapshotStore:
             # snapshot carries; its state is the revision it holds.
             self._capture_catalog_ledger(temp, selected, records)
             dataset_states = {dataset: {} for dataset in selected}
-            from cnequity.storage.lake_write import export_tree, published_layout
+            from cnequity.storage.lake_write import snapshot_layout
 
             revisions = self._current_revisions(selected)
             for dataset in selected:
@@ -893,18 +916,9 @@ class SnapshotStore:
                 )
             for dataset in selected:
                 layer = str(DATASETS[dataset].layer)
-                layout = published_layout(self.config.data_root, dataset)
-                if layout is None:
-                    # Rows the catalog wrote itself, possibly several
-                    # partitions to a file: write each partition out now.
-                    source = temp / ".export" / layer / dataset
-                    export_tree(self.config.data_root, dataset, source)
-                    layout = {}
-                    for path in sorted(source.rglob("*.parquet")):
-                        label = path.parent.relative_to(source).as_posix()
-                        layout.setdefault("" if label == "." else label, []).append(
-                            (path, path.name)
-                        )
+                layout = snapshot_layout(
+                    self.config.data_root, dataset, temp / ".export" / layer / dataset
+                )
                 if not any(layout.values()):
                     raise FileNotFoundError(f"dataset has no parquet files: {dataset}")
                 for label, files in sorted(layout.items()):
@@ -1044,16 +1058,16 @@ class SnapshotStore:
                 "contracts": {
                     dataset: {
                         "schema_version": dataset_contract(dataset)["schema_version"],
-                        "fingerprint": contract_fingerprint(dataset),
+                        "fingerprint": data_contract_fingerprint(dataset),
                     }
                     for dataset in selected
                 },
                 # Keep both names: ``contract_fingerprint`` is convenient for
                 # a release gate, while the per-dataset map above remains the
                 # backwards-compatible detailed contract surface.
-                "contract_fingerprint": contract_fingerprint(),
+                "contract_fingerprint": data_contract_fingerprint(),
                 "contract_fingerprints": {
-                    dataset: contract_fingerprint(dataset) for dataset in selected
+                    dataset: data_contract_fingerprint(dataset) for dataset in selected
                 },
                 "lineage": runtime_lineage(self.config),
                 "runtime_state": plan.runtime_state,
@@ -1627,6 +1641,11 @@ class SnapshotStore:
                 f"snapshot verification failed: missing={verification.missing}, "
                 f"mismatched={verification.mismatched}"
             )
+        if unrestorable := _restore_issues(self._manifest(name)[1]):
+            raise ValueError(
+                "snapshot was taken by a newer cnequity; upgrade cnequity to restore it: "
+                + ", ".join(unrestorable)
+            )
         target_input = Path(target_data_root).expanduser()
         # Preserve the lexical target until every existing ancestor has been
         # lstat'ed.  Resolving first would turn both an external and a dangling
@@ -1759,7 +1778,9 @@ class SnapshotStore:
                 schema_version = identity.get("schema_version")
                 if not schema_version or int(schema_version) < 1:
                     schema_version = dataset_contract(dataset)["schema_version"]
-                fingerprint = identity.get("contract_fingerprint") or contract_fingerprint(dataset)
+                fingerprint = identity.get("contract_fingerprint") or data_contract_fingerprint(
+                    dataset
+                )
                 publishes[dataset] = DatasetPublish(
                     schema_version=int(schema_version),
                     contract_fingerprint=str(fingerprint),

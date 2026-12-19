@@ -1,6 +1,12 @@
 # Troubleshooting
 
-Find the scope of the failure before acting: `cne status` shows the latest run, `cne status --run <run id>` its stages, `cne status --datasets` each dataset's coverage and freshness, and `cne doctor` checks the installation, configuration, and lake state. Findings are written to `meta/quality/findings/<run id>.json`. No failed step changes published data, so do not delete the lake directory, lock files, or data files to make an error go away.
+Look up causes and fixes by symptom: find the scope of the failure with the commands below, then look for the symptom in the matching section's table.
+
+`cne status` shows the latest run, `cne status --run <run id>` its stages, `cne status --datasets` each dataset's coverage and freshness, and `cne doctor` checks the installation, configuration, and lake state. Findings are written to `meta/quality/findings/<run id>.json`.
+
+!!! warning "Do not delete files to clear an error"
+
+    No failed step changes published data, so do not delete the lake directory, lock files, or data files to make an error go away.
 
 ## Queries and publishing {#query-and-publish}
 
@@ -28,7 +34,9 @@ Find the scope of the failure before acting: `cne status` shows the latest run, 
 
 ## Sources and rate limits {#sources}
 
-Rule: time can wait, and a ban costs far more than waiting another day. Do not lower request intervals, run several processes against the same free source, or rotate egress to continue requests that were refused.
+!!! warning "Wait rather than get banned"
+
+    Time can wait, and a ban costs far more than waiting another day. Do not lower request intervals, run several processes against the same free source, or rotate egress to continue requests that were refused.
 
 | Symptom | Cause and fix |
 |---|---|
@@ -43,9 +51,9 @@ Rule: time can wait, and a ban costs far more than waiting another day. Do not l
 
 | Symptom | Cause and fix |
 |---|---|
-| `cne status --datasets` shows a dataset as stale | Check that its group ran on the latest trading day and rerun it with `cne run daily --group <name>`. Quarterly datasets are judged by their own cycle, and weekly groups by the last session they were due |
-| `cne run daily` shows `skipped` on a non-trading day | `reason_code` is `non_trading_day`, which is normal. Fill a missed trading day with `cne run daily --trade-date <date>` |
-| History has gaps | Run `cne backfill <dataset> --start ... --end ... --plan` to see the plan, then run it without `--plan`. Days confirmed empty are skipped by default; `--redo empty` asks again. Snapshot-only datasets cannot recover the past |
+| `cne status --datasets` shows a dataset as stale | Check that its group ran on the latest trading day and rerun it with `cne sync --group <name>`, or catch up only that dataset with `cne sync --datasets <name>`. Quarterly datasets are judged by their own cycle, and weekly groups by the last session they were due |
+| `cne sync` shows `skipped` on a non-trading day | `reason_code` is `non_trading_day`, which is normal. Fill a missed trading day with `cne sync --trade-date <date>` |
+| History has gaps | Run `cne sync --datasets <dataset> --start ... --end ... --plan` to see the plan, then run it without `--plan`. Days confirmed empty are skipped by default; `--redo empty` asks again. Snapshot-only datasets cannot recover the past |
 | A dataset's source has stopped | Use `[datasets.history_until]` to state where its history ends; later days are no longer owed |
 | Disk is full | Below `[storage.free_space].stop_gb`, writes refuse to start and say why. Start with `cne storage usage`: where the space goes and what deleting each part frees at least (snapshots and rehearsal copies are clones on APFS and on Linux file systems with reflink such as btrfs and XFS, which `du` overcounts; ext4 cannot clone, so there each copy takes its full size). `cne run clean` lists old revisions, merged staging, expired logs, and source snapshots that can be removed, and deletes after interactive confirmation; unfinished runs are kept for resuming by default. On small disks, lower `[storage.retention].keep_generations` |
 
@@ -71,4 +79,8 @@ Rule: time can wait, and a ban costs far more than waiting another day. Do not l
 | `localhost:8787` does not open but `127.0.0.1:8787` does | Upgrade to the current version, where the loopback address accepts both |
 | The dashboard still shows the old lake after changing `data.root` | `cne serve` keeps the lake it started with; restart it to switch |
 
+## Next steps {#next}
+
 If you cannot locate the problem, open an Issue with the `cne doctor` output, the command, the run id, and redacted logs. Do not post credentials or personal data paths in an Issue.
+
+For routine operations see [Daily updates](runbook.md); for each command's network and write effects see [network and write effects](../operations/cli-surface.md).

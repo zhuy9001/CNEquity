@@ -146,7 +146,7 @@ def publish_derived_revision(
     *output* is the ``DerivedOutput`` the derivation wrote: a checkout of
     the partitions it changed.
     """
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
     from cnequity.quality.publication import evaluate_publication
     from cnequity.storage.lake_write import DatasetPublish, InputChanged
     from cnequity.storage.revisions import RevisionStore
@@ -208,7 +208,7 @@ def publish_derived_revision(
         factor_metadata["factor_event_proofs"] = proofs
     contract = dataset_contract(dataset)
     schema_version = int(contract["schema_version"])
-    fingerprint = contract_fingerprint(contract)
+    fingerprint = data_contract_fingerprint(dataset)
     metadata = {
         "trade_date": trade_date.isoformat(),
         "layer": "derived",
@@ -322,10 +322,10 @@ def _record_answers(config: Config, run_id: str, answers: list[dict]) -> list[di
 
 @register_step("compact", group="finalize", parallelizable=False)
 def step_compact(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.orchestrator.run_lock import reentrant_run_lock
     from cnequity.storage.catalog_bridge import lake_root
     from cnequity.storage.lake_write import planned_on
     from equitylake_core.lock import lake_read
+    from equitylake_core.runs import reentrant_run_lock
 
     # The run owns its staging. Another run may prepare its own candidate
     # concurrently; publish rechecks the bases and inputs under the write lock.
@@ -369,7 +369,7 @@ def _compact_datasets(
     config: Config, trade_date: date, run_id: str, context: dict, lake_write
 ) -> dict:
     from cnequity.domain.canonical import canonical_policy
-    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+    from cnequity.domain.contracts import data_contract_fingerprint, dataset_contract
     from cnequity.orchestrator.compact_gate import compact_allowed, publication_files
     from cnequity.orchestrator.manifest import Manifest
     from cnequity.storage.coverage import (
@@ -693,7 +693,7 @@ def _compact_datasets(
                 {
                     ds: DatasetPublish(
                         schema_version=int(dataset_contract(ds)["schema_version"]),
-                        contract_fingerprint=contract_fingerprint(dataset_contract(ds)),
+                        contract_fingerprint=data_contract_fingerprint(ds),
                         metadata=_revision_metadata(ds, pcol, rows, change_log, gate_spec),
                     )
                     for ds, pcol, rows, _files, change_log, gate_spec in catalog_pending
@@ -930,7 +930,7 @@ def _fill_traded_status(config: Config, trade_date: date) -> dict | None:
 
     Some funds print on a day no board the status step reads lists them
     (158036.SZ on 2026-10-23), and that key went without a row until a manual
-    `cne repair status-traded`. A positive-volume bar is first-hand proof of
+    repair (now part of daily maintenance). A positive-volume bar is first-hand proof of
     trading; this runs here, after compact, because the status step runs
     before the day's bars exist. It only adds missing keys, and a zero-volume
     bar proves nothing, so a fund that did not trade stays without a row.

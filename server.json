@@ -3,18 +3,18 @@
   "name": "io.github.rootSunc/cnequity",
   "title": "CNEquity",
   "description": "Open-source China A-share data lake for AI agents: prices, fundamentals, flows, events, PIT.",
-  "websiteUrl": "https://rootsunc.github.io/CNEquity/reference/mcp/",
+  "websiteUrl": "https://rootsunc.github.io/CNEquity/query/mcp/",
   "repository": {
     "url": "https://github.com/rootSunc/CNEquity",
     "source": "github"
   },
-  "version": "0.27.0",
+  "version": "0.29.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "cnequity",
-      "version": "0.27.0",
+      "version": "0.29.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

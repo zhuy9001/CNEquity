@@ -6,6 +6,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -290,11 +291,11 @@ def _authoritative_rows_sql(name: str, canonical: str, columns) -> str:
     group = merge_group(name)
     if (
         spec is None
-        or not spec.authoritative_sources
+        or not spec.canonical.authoritative_sources
         or not {"source", *group} <= set(columns or ())
     ):
         return canonical
-    official = ", ".join(_sql_literal(item) for item in spec.authoritative_sources)
+    official = ", ".join(_sql_literal(item) for item in spec.canonical.authoritative_sources)
     return (
         f"SELECT * FROM ({canonical}) "
         f"QUALIFY source IN ({official}) OR NOT bool_or(source IN ({official})) "
@@ -321,6 +322,22 @@ def views_connection(config: Config, *, require_data: bool = False) -> duckdb.Du
     return con
 
 
+def _sql_sources() -> list[Path]:
+    """The modules that write the views' and macros' SQL.
+
+    The adjustment macros, the PIT selection rules and the extra views are
+    written outside this module; a change to any of them must rebuild the
+    database, or it keeps serving the old SQL. All of ``domain/`` is read
+    (about 0.7 MB): a list of files would miss the next module that writes SQL.
+    """
+    package = Path(__file__).resolve().parents[1]
+    query = [
+        package / "query" / name
+        for name in ("views.py", "universe.py", "market.py", "catalog_read.py")
+    ]
+    return sorted([*query, *(package / "domain").glob("*.py")])
+
+
 def _views_inputs(config: Config, *, require_data: bool) -> dict:
     """Digests of everything the view database is derived from.
 
@@ -336,10 +353,8 @@ def _views_inputs(config: Config, *, require_data: bool) -> dict:
 
     common = hashlib.sha256()
     common.update(__version__.encode())
-    for module in ("query/views.py", "domain/datasets.py", "domain/schemas.py"):
-        source = Path(__file__).resolve().parents[1] / module
-        if source.is_file():
-            common.update(source.read_bytes())
+    for source in _sql_sources():
+        common.update(source.read_bytes())
     common.update(
         repr(
             (
@@ -457,7 +472,7 @@ def _build_duckdb_views(config: Config, db_path: Path, *, require_data: bool, fo
     return db_path
 
 
-_ADJUSTABLE = frozenset(name for name, spec in DATASETS.items() if spec.adjustable)
+_ADJUSTABLE = frozenset(name for name, spec in DATASETS.items() if spec.read.adjustable)
 _ADJUST_MODES = ("qfq", "hfq", "total_return")
 
 
@@ -472,10 +487,43 @@ def _composite_inputs() -> frozenset[str]:
             *(name for views in scoped.values() if views is not None for name in views.inputs),
             *(name for name in _ADJUSTABLE if adjustment.views(name)),
             *(name for mode in _ADJUST_MODES for name in adjustment.inputs(mode)),
-            *(name for name, spec in DATASETS.items() if spec.read_also is not None),
-            *(spec.read_also.dataset for spec in DATASETS.values() if spec.read_also is not None),
+            *(name for name, spec in DATASETS.items() if spec.read.read_also is not None),
+            *(
+                spec.read.read_also.dataset
+                for spec in DATASETS.values()
+                if spec.read.read_also is not None
+            ),
             *(name for view in EXTRA_VIEWS for name in view.inputs),
         }
+    )
+
+
+_MACRO_HEADER = re.compile(r"CREATE OR REPLACE MACRO (\w+)\((.*?)\) AS TABLE", re.S)
+
+
+def _refusing_without_inputs(statement: str, adjustment, absent: set[str], config) -> str:
+    """*statement*, or a macro of the same signature that raises when its inputs are absent.
+
+    ``load(adjust=...)`` refuses a lake without the factors it reads and names
+    the command that builds them. The macro read the empty placeholder instead
+    and returned raw prices as adjusted ones, flagged only by ``adj_is_exact``.
+    """
+    from cnequity.query.reader import _missing_dataset_message
+
+    header = _MACRO_HEADER.search(statement)
+    if header is None or not absent:
+        return statement
+    macro, params = header.group(1), header.group(2)
+    mode = next(
+        (mode for mode in ("total_return", "hfq", "qfq") if macro.endswith(f"_{mode}")), None
+    )
+    missing = [name for name in adjustment.inputs(mode) if name in absent] if mode else []
+    if not missing:
+        return statement
+    message = _missing_dataset_message(missing[0], config.data_root, config)
+    return (
+        f"CREATE OR REPLACE MACRO {macro}({params}) AS TABLE "
+        f"SELECT error({_sql_literal(message)}) AS error"
     )
 
 
@@ -504,7 +552,7 @@ def _define_views(
             continue
         # A dataset that also reads another keeps its own rows under
         # <name>_legacy; its public view is defined below the loop.
-        view_name = f"{name}_legacy" if spec.read_also is not None else name
+        view_name = f"{name}_legacy" if spec.read.read_also is not None else name
         if (scoped := read_scope.views(name)) is not None:
             # The market's default scope defines the public view below, once
             # the datasets it binds against exist.
@@ -548,6 +596,8 @@ def _define_views(
             )
         else:
             con.execute(_empty_view_sql(name).replace(f"VIEW {name} AS", f"VIEW {view_name} AS"))
+        if spec.read.as_of_sql is not None:
+            con.execute(spec.read.as_of_sql)
 
     if only is not None and not (only & _composite_inputs()):
         # The views below bind every file of the datasets they read (~3.5 s for
@@ -563,13 +613,20 @@ def _define_views(
                 con.execute(statement)
 
     for name, spec in sorted(DATASETS.items()):
-        if spec.read_also is not None:
-            con.execute(f"CREATE OR REPLACE VIEW {name} AS {spec.read_also.view_sql}")
+        if spec.read.read_also is not None:
+            con.execute(f"CREATE OR REPLACE VIEW {name} AS {spec.read.read_also.view_sql}")
 
     for view in EXTRA_VIEWS:
         con.execute(f"CREATE OR REPLACE VIEW {view.name} AS {view.sql(columns)}")
 
     adjustment = market_adjustment()
+    absent = {
+        name
+        # load() reads absent distributions as none; only the factors are required.
+        for name in ("adj_factors",)
+        if _catalog_table(config, name) is None
+        and (catalog_lake or not _glob_has_files(_view_glob(root, DATASETS[name])[0]))
+    }
     for name in sorted(_ADJUSTABLE):
         for statement in adjustment.views(name):
-            con.execute(statement)
+            con.execute(_refusing_without_inputs(statement, adjustment, absent, config))

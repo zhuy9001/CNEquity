@@ -28,6 +28,7 @@ from cnequity.cli import (  # noqa: F401
     schedule_cmds,
     setup_cmds,
     storage_cmds,
+    sync_cmds,
     tdx_local_cmds,
     ths_official_cmds,
 )

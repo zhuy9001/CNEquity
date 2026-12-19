@@ -1,5 +1,5 @@
 site_name: CNEquity
-site_description: 面向量化研究的中国市场本地数据湖，支持行情、财报、SQL 和 MCP 查询
+site_description: 开源 A股本地数据湖，面向量化研究与回测：免注册、免 Token，86 个日更数据集，复权、PIT 财报与退市股内置，用 Python、SQL 和 AI（MCP）查询
 site_url: https://rootsunc.github.io/CNEquity/
 repo_name: rootSunc/CNEquity
 repo_url: https://github.com/rootSunc/CNEquity
@@ -13,7 +13,7 @@ theme:
   language: zh
   font: false
   icon:
-    logo: material/chart-box-outline
+    logo: material/database-outline
   features:
     - navigation.instant
     - navigation.sections
@@ -22,14 +22,19 @@ theme:
     - search.highlight
     - search.suggest
     - content.code.copy
+    - content.tabs.link
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-7
         name: 切换深色模式
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
+      primary: custom
+      accent: custom
       toggle:
         icon: material/brightness-4
         name: 切换浅色模式
@@ -50,8 +55,14 @@ validation:
 
 markdown_extensions:
   - admonition
+  - pymdownx.details
   - attr_list
   - md_in_html
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.tabbed:
+      alternate_style: true
   - pymdownx.highlight
   - pymdownx.superfences:
       custom_fences:
@@ -64,26 +75,27 @@ markdown_extensions:
       slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
 
 nav:
-  - 入门:
+  - 开始:
       - 首页: index.md
       - 快速开始: getting-started/quickstart.md
       - 安装与升级: getting-started/installation.md
-      - 升级到 0.25.0: getting-started/upgrade-0.25.md
-  - 设计与数据:
-      - 整体设计: architecture/overview.md
+      - 配置: getting-started/configuration.md
+      - 升级到 0.25.0（旧湖）: getting-started/upgrade-0.25.md
+  - 数据:
       - 数据集目录: datasets/catalog.md
       - 字段与单位: datasets/schema.md
       - 财务报表科目: datasets/financial-items.md
-  - 查询与研究:
-      - 查询指南: datasets/query-guide.md
-      - Python API: reference/python-api.md
-      - MCP 接入: reference/mcp.md
-  - 运行与维护:
+  - 查询:
+      - 查询指南: query/guide.md
+      - Python API: query/python-api.md
+      - MCP 接入: query/mcp.md
+  - 运维:
       - 日常更新: operations/runbook.md
       - 故障排查: operations/troubleshooting.md
-      - 配置参考: getting-started/configuration.md
-      - 命令与副作用: reference/cli-surface.md
-  - 许可、来源与引用: legal-and-data-sources.md
+      - 命令与副作用: operations/cli-surface.md
+  - 关于:
+      - 整体设计: architecture/overview.md
+      - 许可、来源与引用: legal-and-data-sources.md
 
 extra:
   version:
@@ -101,5 +113,8 @@ extra:
     - name: English
       link: /CNEquity/en/
       lang: en
+
+extra_css:
+  - assets/site.css
 
 copyright: Copyright © CNEquity Contributors

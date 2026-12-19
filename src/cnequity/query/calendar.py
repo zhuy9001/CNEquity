@@ -89,9 +89,17 @@ def _load_trading_calendar_df(
 
 
 def list_trading_dates(
-    config: Config, start: date, end: date, *, include_staging: bool = False
+    config: Config,
+    start: date,
+    end: date,
+    *,
+    include_staging: bool = False,
+    warn_partial: bool = True,
 ) -> list[date]:
     """Trading days in [start, end] from curated data or the bundled calendar.
+
+    *warn_partial* off: a caller that accepts the filled dates says so, and a
+    published calendar shorter than the window is not logged as a warning.
 
     Never fall back to plain weekdays for the CN market: that would classify
     Spring Festival and National Day as sessions when the lake has not yet
@@ -105,7 +113,7 @@ def list_trading_dates(
         expected_days = (end - start).days + 1
         if covered == expected_days:
             return cal.filter(session_expr())["trade_date"].sort().to_list()
-        logger.warning(
+        (logger.warning if warn_partial else logger.debug)(
             "trading_calendar only covers %d/%d calendar day(s) in %s..%s; "
             "filling missing dates from the seed and bar evidence",
             covered,
@@ -182,11 +190,19 @@ def last_listed_sessions(config, removals: dict[str, date]) -> dict[str, date]:
 
     Symbols whose removal predates the trading calendar are left out rather
     than given a calendar-day guess.
+
+    The window reaches back to the oldest removal, often decades before what a
+    quick lake publishes; the dates filled there are accepted, so that is not
+    a warning on every init. Before the holiday table (2016) without bars, a
+    filled date is a weekday rule, wrong only around Chinese holidays, and
+    still closer than the removal date itself.
     """
     if not removals:
         return {}
     start = min(removals.values()) - timedelta(days=_MAX_LOOKBACK_DAYS)
-    sessions = list_trading_dates(config, start, max(removals.values()), include_staging=True)
+    sessions = list_trading_dates(
+        config, start, max(removals.values()), include_staging=True, warn_partial=False
+    )
     out = {}
     for symbol, removal in removals.items():
         index = bisect_left(sessions, removal) - 1
