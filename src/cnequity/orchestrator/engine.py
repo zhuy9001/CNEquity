@@ -1078,8 +1078,13 @@ class JobEngine:
     def _init_execution_batches(self, run_id: str) -> list[Any]:
         batches: list[Any] = list(self.manifest.get_batches_for_run(run_id))
         outcomes = self.manifest.get_run_metadata(run_id).get("step_outcomes", {})
+        batch_datasets = {str(batch["dataset"]) for batch in batches}
         batches.extend(
             {"dataset": name, "logical_step": True, **outcome} for name, outcome in outcomes.items()
+            if not (
+                name not in batch_datasets
+                and outcome.get("execution_status") in {"failed", "interrupted"}
+            )
         )
         return batches
 

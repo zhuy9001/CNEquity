@@ -10,6 +10,22 @@ version: 1
 generated_from: src/cnequity/domain/datasets.py
 last_reviewed_at: unknown
 sources:
+  tdx_local:
+    owner: 通达信（用户提供的本地行情文件）
+    access_type: local_user_supplied_file
+    tos_url: unknown
+    tos_reviewed_at: unknown
+    authentication: not_applicable
+    personal_use: unknown
+    commercial_use: unknown
+    cache_allowed: unknown
+    redistribution: unknown
+    rate_limit: not_applicable
+    retained_payloads: local_file_supplied_by_user
+    legal_status: unknown
+    notes: 从用户指定的 vipdoc .day 文件导入；软件不会下载文件，原始数据使用权限仍由上游条款决定。
+    derived: false
+
   tdx_protocol:
     owner: 通达信（TongDaXin；协议来源归属待核实）
     access_type: proprietary_protocol_endpoint

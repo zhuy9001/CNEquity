@@ -21,6 +21,7 @@ curated lake, which is ~1 when volume is 股 and ~100 when it is 手):
 vendor           native     evidence
 ===============  =========  =====================================
 tdx_protocol     手         median 100.000 over 12,182,204 rows
+tdx_local        股         local ``vipdoc`` .day stock bars, checked against amount / close
 ths              股         median 0.999 over 5,303,037 rows
 baostock         股         median 1.000 over 374,888 rows
 sina             股         vendor docs; ``amount`` is not served,

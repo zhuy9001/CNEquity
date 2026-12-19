@@ -357,6 +357,42 @@ def test_retry_runs_missing_init_steps(cfg):
     assert pending_phases(phases, batches) == ["phase3_index_and_status", "phase4_finalize"]
 
 
+def test_resume_retries_failed_logical_step_without_worker_batches(cfg):
+    init_data_layout(cfg)
+    phases = ["phase1_reference", "phase2c_daily_bars_backfill"]
+    engine = JobEngine(cfg)
+    manifest = engine.manifest
+    run_id = manifest.start_run(
+        "init",
+        {"phases": phases, "trade_date": "2024-06-28"},
+    )
+    for batch_id, step in (("instruments", "instruments"), ("calendar", "trading_calendar")):
+        manifest.start_batch(run_id, batch_id, step, step)
+        manifest.finish_batch(run_id, batch_id, "success")
+    manifest.mutate_run_metadata(
+        run_id,
+        lambda meta: meta.setdefault("step_outcomes", {}).update(
+            {
+                "daily_bars": {
+                    "execution_status": "failed",
+                    "coverage_status": "unknown",
+                    "publication_status": "none",
+                    "reason_code": "execution_error",
+                    "status": "failed",
+                }
+            }
+        ),
+    )
+
+    batches = engine._init_execution_batches(run_id)
+
+    assert not any(
+        dict(batch).get("logical_step") and batch["dataset"] == "daily_bars"
+        for batch in batches
+    )
+    assert pending_phases(phases, batches) == ["phase2c_daily_bars_backfill"]
+
+
 def test_init_never_starts_a_second_run_over_an_incomplete_one(cfg, monkeypatch):
     """It resumes that run instead — what it must never do is start over."""
     init_data_layout(cfg)

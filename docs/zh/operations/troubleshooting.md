@@ -33,6 +33,7 @@
 | 现象 | 原因与处理 |
 |---|---|
 | 请求被拒、超时或连接被重置 | `cne sources limits` 查看冷却与预算，冷却结束后再续跑。需要验证时用 `cne sources probe --only <来源>` 做有限探测 |
+| TDX 行情主机（TCP 7709）不可用 | 先用当前湖配置运行 `cne sources probe --only tdx_protocol --config <配置文件>`。若失败，打开通达信客户端并连接行情主站，在任务管理器「详细信息」中找到客户端 PID，然后运行 `netstat -ano | findstr "<PID>"`。查看该 PID 的 `ESTABLISHED` 行，远端地址一栏的 IP 和端口就是客户端实际连接的行情主机；不要把本地地址当成主机地址。随后用项目的 TDX 协议客户端对该 IP:端口请求一页已知证券日线，确认返回有效行情后，再把地址加入 `[tdx_protocol.hosts].standard` 并重新探测。通达信使用原始 TCP 协议，普通 HTTP 代理设置不代理该连接；多个主机的 TCP 端口可达也不代表它们会返回行情数据。 |
 | Baostock 黑名单或「今日请求已达上限」 | 每天 5 万次、单连接，黑名单冻结时长随当年次数增加。客户端会停在本地并冷却，已取到的标的会保留；冷却结束后重跑同一条命令 |
 | 东方财富数据中心报 `rejected schema` | 来源的列与客户端契约不一致，该组不会发布。保留报表名与错误码，检查是否有修复版本或提交 Issue；不要把它当作空数据 |
 | `daily_bars` 报 `remain absent`，水位不前进 | 窗口内有证券缺了某个交易日，主来源和备用来源都补不上。查 findings 里的 `daily_bars_interior_gap`：缺的是 ETF/LOF 时核对 `[universe].ingest`；只缺当天时等备用来源额度恢复后 `cne run retry`；用 `cne sources substitutes` 核对独立备源 |
